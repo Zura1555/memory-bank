@@ -75,6 +75,7 @@ export function jobView(job: JobRecord, now = Date.now()): JobView {
     REPAIR_REJECTED: "The single targeted repair failed required validation. No repaired output is shown.",
     REPAIR_EXHAUSTED: "This job has already used its single targeted repair. No unchecked output is shown.",
     REPAIR_CREDIT_EXHAUSTED: "Available authorized credit cannot cover the targeted repair and fresh review. No additional model call was made.",
+    PHASE_SPEND_EXHAUSTED: "The reserved spend for this phase is exhausted. No additional model call was made.",
     MODEL_DISPATCH_UNCERTAIN: "The model dispatch outcome is uncertain. Operator reconciliation is required; no automatic retry was made.",
     MODEL_USAGE_UNAVAILABLE: "Reported model cost is unavailable. Operator reconciliation is required; no additional repair call was made.",
     INTERNAL_FAILURE: "The requested stage failed. No unchecked output is shown.",
@@ -97,9 +98,27 @@ export function jobView(job: JobRecord, now = Date.now()): JobView {
   };
 }
 
+interface AttemptIssue {
+  path: (string | number)[];
+  message: string;
+}
+
+function sanitizedStoredIssues(value: unknown): { issueCount: number; issues: AttemptIssue[] } {
+  const stored = Array.isArray(value) ? value : [];
+  const issues = stored.slice(0, 10).map((item) => {
+    const raw = typeof item === "object" && item !== null ? item as { path?: unknown; message?: unknown } : {};
+    const path = (Array.isArray(raw.path) ? raw.path : []).slice(0, 32)
+      .filter((part): part is string | number => typeof part === "string" || typeof part === "number")
+      .map((part) => typeof part === "string" ? part.slice(0, 200) : part);
+    return { path, message: (typeof raw.message === "string" ? raw.message : "").slice(0, 500) };
+  });
+  return { issueCount: stored.length, issues };
+}
+
 export async function getOwnedJob(env: Env, jobId: string, authorization: string | null): Promise<JobView> {
   const hash = await capabilityHash(authorization);
-  const job = await ownedJob(database(env), jobId, hash);
+  const pool = database(env);
+  const job = await ownedJob(pool, jobId, hash);
   if ((job.assessment_state === "ready" && job.assessment_result) || (job.brief_state === "ready" && job.brief_result)) {
     const corpus = await loadCorpus(env);
     if (corpus.manifest.corpusVersion !== job.corpus_version || corpus.manifestSha256 !== job.corpus_sha256) {
@@ -113,5 +132,36 @@ export async function getOwnedJob(env: Env, jobId: string, authorization: string
       job.brief_result = revalidateBrief(floored, job.request_text, corpus, job.assessment_result ?? undefined);
     }
   }
-  return jobView(job);
+  const view = jobView(job);
+  if (view.error) {
+    const closed = new Set(["failed", "reconciliation_required"]);
+    const assessmentFailed = closed.has(job.assessment_state);
+    const briefFailed = closed.has(job.brief_state);
+    const phase = assessmentFailed && briefFailed
+      ? (job.brief_finished_at?.getTime() ?? 0) > (job.assessment_finished_at?.getTime() ?? 0) ? "brief" : "assessment"
+      : briefFailed ? "brief" : assessmentFailed ? "assessment" : null;
+    if (phase) {
+      const attempts = await pool.query<{
+        call_index: number;
+        failure_phase: string | null;
+        validation_issues: unknown;
+      }>(
+        `SELECT call_index, failure_phase, validation_issues FROM model_attempts
+         WHERE job_id = $1 AND phase = $2 AND state IN ('failed', 'uncertain', 'invalid')
+         ORDER BY call_index DESC, created_at DESC LIMIT 1`,
+        [job.id, phase],
+      );
+      const attempt = attempts.rows[0];
+      if (attempt) {
+        const { issueCount, issues } = sanitizedStoredIssues(attempt.validation_issues);
+        view.error.details = {
+          callIndex: attempt.call_index,
+          failurePhase: attempt.failure_phase,
+          issueCount,
+          ...(issues.length ? { issues } : {}),
+        };
+      }
+    }
+  }
+  return view;
 }

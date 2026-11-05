@@ -1,3 +1,4 @@
+import type { Pool } from "pg";
 import type { Env, QueueMessage } from "./env.ts";
 import { database } from "./db.ts";
 
@@ -10,7 +11,10 @@ interface PendingOutbox {
 }
 
 export async function publishPendingOutbox(env: Env): Promise<void> {
-  const pool = database(env);
+  await publishPending(database(env), (message) => env.JOB_QUEUE.send(message));
+}
+
+export async function publishPending(pool: Pick<Pool, "query">, send: (message: QueueMessage) => Promise<unknown>): Promise<void> {
   const pending = await pool.query<PendingOutbox>(
     `SELECT o.id, o.job_id, o.phase, o.workflow_id, r.id AS attempt_id
      FROM job_outbox o JOIN phase_reservations r
@@ -20,13 +24,25 @@ export async function publishPendingOutbox(env: Env): Promise<void> {
      LIMIT 25`,
   );
   for (const row of pending.rows) {
-    const message: QueueMessage = {
-      jobId: row.job_id,
-      phase: row.phase,
-      attemptId: row.attempt_id,
-      workflowId: row.workflow_id,
-    };
-    await env.JOB_QUEUE.send(message);
+    const claimed = await pool.query(
+      "UPDATE workflow_control SET active_attempt_id = $1, updated_at = now() WHERE singleton AND active_attempt_id IS NULL",
+      [row.attempt_id],
+    );
+    if (!claimed.rowCount) return;
+    try {
+      await send({
+        jobId: row.job_id,
+        phase: row.phase,
+        attemptId: row.attempt_id,
+        workflowId: row.workflow_id,
+      });
+    } catch (error) {
+      await pool.query(
+        "UPDATE workflow_control SET active_attempt_id = NULL WHERE singleton AND active_attempt_id = $1",
+        [row.attempt_id],
+      ).catch(() => undefined);
+      throw error;
+    }
     await pool.query("UPDATE job_outbox SET published_at = now() WHERE id = $1 AND published_at IS NULL", [row.id]);
   }
 }

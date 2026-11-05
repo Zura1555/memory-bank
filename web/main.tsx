@@ -484,6 +484,17 @@ function Badge({ children, tone = "neutral" }: { children: string; tone?: string
   return <span className={`badge badge-${tone}`}>{children}</span>;
 }
 
+function FailureDiagnostics({ details }: { details: NonNullable<JobView["error"]>["details"] }) {
+  if (!details) return null;
+  return <>
+    {typeof details.callIndex === "number" && <p>Dispatch call {details.callIndex} failed{details.failurePhase ? ` during ${label(details.failurePhase)}` : ""}.</p>}
+    {details.issueCount > 0 && <p>{details.issueCount} validation issue{details.issueCount === 1 ? "" : "s"}.</p>}
+    {(details.issues ?? []).slice(0, 3).map((issue, index) => (
+      <p key={index}>{issue.path.length > 0 ? `${issue.path.join(".")}: ` : ""}{issue.message}</p>
+    ))}
+  </>;
+}
+
 type ClaimMap = Map<string, Claim>;
 type InspectPassage = (ref: SourceRef) => void;
 
@@ -2099,7 +2110,7 @@ function App({ active }: { active: boolean }) {
                 <div><strong>{submittingRequest ? "Submitting request for admission" : !job ? "Retrieving job status" : assessmentState === "queued" ? "Waiting in the service queue" : assessmentState === "not_started" ? "Assessment is not started" : label(job.stage)}</strong><p>Results appear after reference checks and independent support review complete.</p><AssessmentProgress stage={job?.stage} /></div>
               </div>
             )}
-            {assessmentState === "failed" && <div className="notice notice-error" role="alert"><strong>Assessment failed.</strong> {job?.error?.message ?? "No checked past-example result is available."}</div>}
+            {assessmentState === "failed" && <div className="notice notice-error" role="alert"><strong>Assessment failed.</strong> {job?.error?.message ?? "No checked past-example result is available."}<FailureDiagnostics details={job?.error?.details} /></div>}
             {assessmentState === "reconciliation_required" && <div className="notice notice-warning" role="alert"><strong>Assessment needs operator reconciliation.</strong> {job?.error?.message ?? "The service could not establish the dispatch outcome. No automatic retry was made."}</div>}
             {assessmentState === "ready" && !assessment && <div className="notice notice-error" role="alert">The service did not return a supported checked assessment. No result is shown.</div>}
             {!session && !submittingRequest && <p className="notice notice-warning" role="status">No current checked answer is available. No selections or dependent brief remain.{previousJob ? " Previous content is historical only." : ""}</p>}
@@ -2272,7 +2283,7 @@ function App({ active }: { active: boolean }) {
               </div>
             )}
             {briefState === "ready" && !job?.brief && pollMode === "brief" && <div className="status-panel" role="status" aria-live="polite"><span className="status-indicator" aria-hidden="true" /><div><strong>Retrieving the checked brief</strong><p>The service reported readiness; the checked result is still being fetched.</p></div></div>}
-            {briefState === "failed" && <div className="notice notice-error" role="alert"><strong>Brief check failed.</strong> {job?.error?.message ?? "No checked brief is available."}</div>}
+            {briefState === "failed" && <div className="notice notice-error" role="alert"><strong>Brief check failed.</strong> {job?.error?.message ?? "No checked brief is available."}<FailureDiagnostics details={job?.error?.details} /></div>}
             {briefState === "reconciliation_required" && <div className="notice notice-warning" role="alert"><strong>Brief needs operator reconciliation.</strong> {job?.error?.message ?? "The service could not establish the dispatch outcome. No automatic retry was made."}</div>}
             {briefState === "ready" && !job?.brief && pollMode !== "brief" && <div className="notice notice-error" role="alert">The service did not return a supported checked brief. No result is shown.</div>}
             {briefState === "ready" && job?.brief && (

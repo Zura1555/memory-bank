@@ -45,15 +45,6 @@ async function saveOutbox(client: PoolClient, jobId: string, phase: "assessment"
     "INSERT INTO job_outbox (id, job_id, phase, attempt_no, workflow_id) VALUES ($1, $2, $3, $4, $5)",
     [randomUUID(), jobId, phase, attemptNo, workflowId],
   );
-  await client.query("UPDATE workflow_control SET active_attempt_id = $1, updated_at = now() WHERE singleton", [reservationId]);
-}
-
-async function lockWorkflow(client: PoolClient): Promise<void> {
-  const result = await client.query<{ active_attempt_id: string | null }>(
-    "SELECT active_attempt_id FROM workflow_control WHERE singleton FOR UPDATE",
-  );
-  if (!result.rowCount) throw new Error("WORKFLOW_CONTROL_UNINITIALIZED");
-  if (result.rows[0].active_attempt_id) throw new HttpFailure(409, "WORKFLOW_BUSY", true);
 }
 
 export async function createAssessmentJob(env: Env, request: string): Promise<CreateJobResponse> {
@@ -64,7 +55,6 @@ export async function createAssessmentJob(env: Env, request: string): Promise<Cr
   const jobId = randomUUID();
   const expiresAt = new Date(Date.now() + JOB_LIFETIME_MS).toISOString();
   await transaction(database(env), async (client) => {
-    await lockWorkflow(client);
     await reserveBudget(client);
     await client.query(
       "INSERT INTO jobs (id, capability_hash, request_text, corpus_version, corpus_sha256, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -103,7 +93,6 @@ export async function startBrief(env: Env, jobId: string, capability: Buffer, se
   const checkedSelections = normalizedSelections(validateSelections(normalizedInput, assessment, corpus));
 
   const result = await transaction(pool, async (client) => {
-    await lockWorkflow(client);
     const currentResult = await client.query<{
       brief_state: PhaseState;
       assessment_state: PhaseState;

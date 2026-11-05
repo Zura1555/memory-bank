@@ -2127,7 +2127,7 @@ test("provider generation binds request inventories and each case claim to their
     checks: {},
   });
   assert.equal(validate(valid), true);
-  const normalizedProvider = assessmentDraftPrompt(request, corpus).responseSchema!.parse(valid);
+  const normalizedProvider = assessmentDraftPrompt(request, corpus).responseSchema!.parse(valid) as AssessmentOutput;
   if (!("contrasts" in normalizedProvider)) throw new Error("Expected the assessment parser output.");
   assert.deepEqual(normalizedProvider.requestConstraints.recovery_operations, [recoveryQuote]);
   assert.deepEqual(normalizedProvider.cases[0].artifactWork[0].requestQuotes, [recoveryQuote]);
@@ -2163,7 +2163,7 @@ test("provider generation binds request inventories and each case claim to their
     }],
   });
   assert.equal(validate(quotedComparison), true);
-  const normalizedComparison = assessmentDraftPrompt(request, corpus).responseSchema!.parse(quotedComparison);
+  const normalizedComparison = assessmentDraftPrompt(request, corpus).responseSchema!.parse(quotedComparison) as AssessmentOutput;
   if (!("contrasts" in normalizedComparison)) throw new Error("Expected the assessment parser output.");
   assert.equal(normalizedComparison.contrasts[0].comparisons[0].requirementQuote, recoveryQuote);
   const freeFormReason = structuredClone(ownContrast);

@@ -268,7 +268,17 @@ export interface JobView {
   briefProcessingMs: number | null;
   assessment?: AssessmentResult;
   brief?: BriefResult;
-  error?: { code: string; message: string; retryable: boolean };
+  error?: {
+    code: string;
+    message: string;
+    retryable: boolean;
+    details?: {
+      callIndex?: number;
+      failurePhase?: string | null;
+      issueCount: number;
+      issues?: { path: (string | number)[]; message: string }[];
+    };
+  };
 }
 
 export interface PassageView extends SourceRef {

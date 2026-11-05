@@ -2,5 +2,8 @@
 // Recovered #32 generation + provider latency was 241.640 s; allow bounded headroom.
 export const MODEL_REQUEST_TIMEOUT_MS = 300_000;
 export const PAID_STEP_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_MS / 1_000 + 30;
-// One job-wide repair may add a draft and fresh review to a phase.
-export const EXPOSED_PHASE_TIMEOUT_MS = (4 * PAID_STEP_TIMEOUT_SECONDS + 30) * 1_000;
+// Worst-case decomposed phase: ~19 base calls (1 request parse + 8 case drafts
+// + 1 synthesis draft + 8 case reviews + 1 synthesis review; the brief fits
+// inside the same bound) plus a repair draft, a fresh review and headroom.
+// This is a give-up bound for the exposed runner, not a latency target.
+export const EXPOSED_PHASE_TIMEOUT_MS = (32 * PAID_STEP_TIMEOUT_SECONDS + 30) * 1_000;

@@ -2,7 +2,7 @@ import * as z from "zod";
 import type { ArtifactReview, AssessmentResult, BriefResult, Claim, Selection } from "../shared/protocol.ts";
 import { boundAssessmentQuotes, compareRequestConstraints, completeRequestQuotes, completeRequestRoles, pureAssessmentGoalQuotes, requestSpans, type RequestSpan } from "./request-constraints.ts";
 import type { CorpusSnapshot } from "./corpus.ts";
-import { assessmentReviewSchema, briefSupportReviewSchema, type AssessmentDraft, type AssessmentOutput, type AssessmentReview, type BriefDraft, type BriefSupportReview } from "./schemas.ts";
+import { assessmentReviewSchema, briefSupportReviewSchema, type AssessmentDraft, type AssessmentReview, type BriefDraft, type BriefSupportReview, type DraftStageOutput } from "./schemas.ts";
 import { GateFailure, validateArtifactReview, validateBriefDraft, validateSupportReview } from "./gates.ts";
 import type { StagePrompt } from "./prompts.ts";
 import { isSourceHistoryQualification } from "./source-history.ts";
@@ -578,7 +578,7 @@ export function repairPrompt(base: StagePrompt, originalDraft: unknown, plan: Re
   }
   const slots = repairSlots(base, plan);
   const properties = Object.fromEntries(slots.map((slot) => [slot.id, slot.schema])) as Record<string, z.ZodType>;
-  const patchSchema = z.strictObject(properties).transform((patch, context): AssessmentOutput | BriefDraft => {
+  const patchSchema = z.strictObject(properties).transform((patch, context): DraftStageOutput => {
     const repaired = mergeRepairSlots(originalDraft, slots, patch);
     const parsed = responseSchema.safeParse(repaired);
     if (!parsed.success) {
@@ -602,7 +602,7 @@ export function repairPrompt(base: StagePrompt, originalDraft: unknown, plan: Re
         defects: plan.defects.filter((defect) => sameJson(defect.path, path)).map(({ code, message }) => ({ code, message })),
       })),
     },
-    responseSchema: patchSchema as z.ZodType<AssessmentOutput | BriefDraft>,
+    responseSchema: patchSchema as z.ZodType<DraftStageOutput>,
   };
 }
 

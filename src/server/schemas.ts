@@ -243,7 +243,7 @@ const assessmentRequestRoleSchema = z.union([
   }),
 ]);
 
-function assessmentRequestRolesFor(request: string) {
+export function assessmentRequestRolesFor(request: string) {
   const spans = requestSpans(request);
   return z.strictObject(Object.fromEntries(spans.map(({ spanId }) => [spanId, assessmentRequestRoleSchema])))
     .superRefine((roles, context) => {
@@ -384,39 +384,170 @@ function ownedArtifactWorkFor(
   }).pipe(artifactWorkFor(sourceRefs));
 }
 
-export function assessmentDraftSchemaFor(request: string, sources: { caseId: string; artifacts: { artifactId: string; passageIds: string[] }[]; passageIds: string[] }[]) {
+export interface AssessmentCaseSource {
+  caseId: string;
+  artifacts: { artifactId: string; passageIds: string[] }[];
+  passageIds: string[];
+}
+
+function artifactSourceRefsFor(sources: AssessmentCaseSource[]) {
+  return Object.fromEntries(sources.flatMap((item) => item.artifacts.map((artifact) => [
+    `${item.caseId}/${artifact.artifactId}`, z.array(z.enum(artifact.passageIds)).min(1).max(16),
+  ])));
+}
+
+function caseScopedClaimsFor(requestQuotes: z.ZodArray<z.ZodType<string, string>>, source: AssessmentCaseSource, claimId: z.ZodType<string, string> = id) {
+  if (source.passageIds.length === 0) return [];
+  const scope = { caseId: z.literal(source.caseId), sourceRefs: z.array(z.enum(source.passageIds)).min(1).max(16) };
+  return [
+    globalAssessmentClaim.options[0].extend({ ...scope, claimId, requestQuotes }),
+    globalAssessmentClaim.options[1].extend({ ...scope, claimId, sourceRefs: z.array(scope.sourceRefs.element).length(1) }),
+  ];
+}
+
+function caseEvidenceRequestsFor(
+  requestQuotes: z.ZodArray<z.ZodType<string, string>>,
+  artifactSourceRefs: Record<string, z.ZodArray<z.ZodType<string, string>>>,
+  source: AssessmentCaseSource,
+) {
+  return source.artifacts.filter((artifact) => artifact.passageIds.length > 0).map((artifact) =>
+    missingEvidenceRequest.extend({
+      caseId: z.literal(source.caseId), artifactId: z.literal(artifact.artifactId),
+      sourceRefs: artifactSourceRefs[`${source.caseId}/${artifact.artifactId}`],
+      requestQuotes: z.array(requestQuotes.element).min(1).max(8),
+    }),
+  );
+}
+
+function caseRankingFor(requestQuotes: z.ZodArray<z.ZodType<string, string>>, source: AssessmentCaseSource) {
+  const sourceRefs = z.array(source.passageIds.length ? z.enum(source.passageIds) : id).min(1).max(16);
+  const ownComparison = z.union(comparison.options.map((option) => option.extend({
+    requirementQuote: option.shape.requirementQuote instanceof z.ZodNull ? option.shape.requirementQuote : requestQuotes.element,
+    evidence: comparisonFields.evidence.extend({ sourceRefs: z.array(sourceRefs.element).length(1), requestQuotes: z.array(requestQuotes.element).max(0) }),
+    assessment: comparisonFields.assessment.extend({ sourceRefs, requestQuotes }),
+    implication: comparisonFields.implication.extend({ artifactId: source.artifacts.length ? z.enum(source.artifacts.map((artifact) => artifact.artifactId)) : id }),
+  })));
+  const comparisons = z.array(ownComparison).max(source.passageIds.length ? 24 : 0);
+  const reasons = z.array(artifactFact.extend({
+    sourceRefs: z.array(sourceRefs.element).length(1), kind: z.literal("source_fact"), requestQuotes: z.array(requestQuotes.element).max(0),
+  })).min(1).max(16);
+  const payload = z.strictObject({ state: lead.shape.state, reasons, comparisons });
+  return { lead: payload, contrast: payload };
+}
+
+function caseClaimIdFor(caseId: string) {
+  return z.string().max(64).regex(new RegExp(`^${caseId}-[a-z0-9-]{1,50}$`));
+}
+
+export function assessmentCaseDraftSchemaFor(request: string, source: AssessmentCaseSource) {
+  const requestQuotes = requestQuoteList(request, 8);
+  const artifactSourceRefs = artifactSourceRefsFor([source]);
+  const scopedClaims = caseScopedClaimsFor(requestQuotes, source, caseClaimIdFor(source.caseId));
+  return z.strictObject({
+    outcome: caseDraft.shape.outcome,
+    artifactWork: z.strictObject(Object.fromEntries(source.artifacts.map((artifact) => [
+      artifact.artifactId, ownedArtifactWorkFor(artifactSourceRefs[`${source.caseId}/${artifact.artifactId}`], requestQuotes.element),
+    ]))),
+    claims: scopedClaims.length ? z.array(z.union(scopedClaims)).max(400) : z.array(assessmentDraftSchema.shape.claims.element).max(0),
+  });
+}
+
+export function assessmentSynthesisSchemaFor(request: string, sources: AssessmentCaseSource[]) {
+  const requestQuotes = requestQuoteList(request, 8);
+  const artifactSourceRefs = artifactSourceRefsFor(sources);
+  const spans = requestSpans(request);
+  const goalSources = Object.values(artifactSourceRefs).map((refs) => refs.element);
+  const goalAnswer = assessmentGoal.omit({ requestQuote: true }).extend({
+    sourceRefs: z.array(goalSources.length ? z.union(goalSources) : id).min(1).max(goalSources.length ? 16 : 0),
+  });
+  const scopedClaims = sources.flatMap((source) => caseScopedClaimsFor(requestQuotes, source, caseClaimIdFor(source.caseId)));
+  const scopedEvidenceRequests = sources.flatMap((item) => caseEvidenceRequestsFor(requestQuotes, artifactSourceRefs, item));
+  return z.strictObject({
+    assessmentGoals: z.strictObject(Object.fromEntries(spans.map(({ spanId }) => [spanId, goalAnswer.nullable()]))),
+    leads: z.strictObject(Object.fromEntries(sources.map((source) => [source.caseId, caseRankingFor(requestQuotes, source).lead.nullable()]))),
+    contrasts: z.strictObject(Object.fromEntries(sources.map((source) => [source.caseId, caseRankingFor(requestQuotes, source).contrast.nullable()]))),
+    clarifyingClaimIds: z.array(id).max(8),
+    missingEvidenceRequests: scopedEvidenceRequests.length ? z.array(z.union(scopedEvidenceRequests)).max(16) : z.array(missingEvidenceRequest).max(0),
+    claims: scopedClaims.length ? z.array(z.union(scopedClaims)).max(400) : z.array(globalAssessmentClaim).max(0),
+  }).superRefine((synthesis, context) => {
+    if (Object.values(synthesis.leads).filter((item) => item !== null).length > 3
+      || Object.values(synthesis.contrasts).filter((item) => item !== null).length > 8) {
+      context.addIssue({ code: "custom", message: "Tier nominations exceed their bounded counts." });
+    }
+    if (sources.some(({ caseId }) => synthesis.leads[caseId] !== null && synthesis.contrasts[caseId] !== null)) {
+      context.addIssue({ code: "custom", message: "A case cannot be both a lead and a contrast." });
+    }
+  });
+}
+
+// Server-side merge of the decomposed substage wire outputs into the exact wire
+// object the monolithic assessment draft produces. claimSourceIndex records the
+// producing substage slot (case order, then synthesis) for repair provenance.
+export function composeAssessmentDraftWire(
+  request: string,
+  sources: AssessmentCaseSource[],
+  rolesWire: unknown,
+  caseWires: unknown[],
+  synthesisWire: unknown,
+): { wire: Record<string, unknown>; claimSourceIndex: Map<string, number> } {
+  const spans = requestSpans(request);
+  const roles = rolesWire as Record<string, { dimensions?: string[] } | undefined>;
+  const dimensions = Object.keys(requestConstraintsSchema.shape);
+  const synthesis = synthesisWire as {
+    assessmentGoals: Record<string, unknown>;
+    leads: Record<string, { state: unknown; reasons: unknown; comparisons: unknown } | null>;
+    contrasts: Record<string, { state: unknown; reasons: unknown; comparisons: unknown } | null>;
+    clarifyingClaimIds: unknown;
+    missingEvidenceRequests: unknown;
+    claims: { claimId: string }[];
+  };
+  const claimSourceIndex = new Map<string, number>();
+  const cases: Record<string, unknown> = {};
+  const claims: unknown[] = [];
+  for (const [index, source] of sources.entries()) {
+    const caseWire = caseWires[index] as { outcome: unknown; artifactWork: unknown; claims: { claimId: string }[] };
+    const lead = synthesis.leads[source.caseId];
+    const contrast = synthesis.contrasts[source.caseId];
+    if (lead != null && contrast != null) throw new Error("ASSESSMENT_COMPOSE_TIER_CONFLICT");
+    cases[source.caseId] = lead != null
+      ? { outcome: caseWire.outcome, artifactWork: caseWire.artifactWork, tier: "lead", ...lead }
+      : contrast != null
+        ? { outcome: caseWire.outcome, artifactWork: caseWire.artifactWork, tier: "contrast", ...contrast }
+        : { outcome: caseWire.outcome, artifactWork: caseWire.artifactWork, tier: "context" };
+    for (const claim of caseWire.claims) {
+      claimSourceIndex.set(claim.claimId, index);
+      claims.push(claim);
+    }
+  }
+  for (const claim of synthesis.claims) {
+    claimSourceIndex.set(claim.claimId, sources.length);
+    claims.push(claim);
+  }
+  return {
+    wire: {
+      requestConstraints: Object.fromEntries(dimensions.map((dimension) => [
+        dimension,
+        spans.filter((span) => roles[span.spanId]?.dimensions?.includes(dimension)).map((span) => span.spanId),
+      ])),
+      assessmentGoals: synthesis.assessmentGoals,
+      cases,
+      clarifyingClaimIds: synthesis.clarifyingClaimIds,
+      missingEvidenceRequests: synthesis.missingEvidenceRequests,
+      claims,
+    },
+    claimSourceIndex,
+  };
+}
+
+export function assessmentDraftSchemaFor(request: string, sources: AssessmentCaseSource[]) {
   const requestConstraints = requestInventoryFor(request);
   const requestQuotes = requestQuoteList(request, 8);
   const requestQuote = requestQuotes.element;
-  const artifactSourceRefs = Object.fromEntries(sources.flatMap((item) => item.artifacts.map((artifact) => [
-    `${item.caseId}/${artifact.artifactId}`, z.array(z.enum(artifact.passageIds)).min(1).max(16),
-  ])));
-  const scopedClaims = sources.filter((item) => item.passageIds.length > 0).flatMap((item) => {
-    const scope = { caseId: z.literal(item.caseId), sourceRefs: z.array(z.enum(item.passageIds)).min(1).max(16) };
-    return [
-      globalAssessmentClaim.options[0].extend({ ...scope, requestQuotes }),
-      globalAssessmentClaim.options[1].extend({ ...scope, sourceRefs: z.array(scope.sourceRefs.element).length(1) }),
-    ];
-  });
-  const scopedEvidenceRequests = sources.flatMap((item) => item.artifacts.filter((artifact) => artifact.passageIds.length > 0).map((artifact) =>
-    missingEvidenceRequest.extend({
-      caseId: z.literal(item.caseId), artifactId: z.literal(artifact.artifactId),
-      sourceRefs: artifactSourceRefs[`${item.caseId}/${artifact.artifactId}`],
-      requestQuotes: z.array(requestQuotes.element).min(1).max(8),
-    }),
-  ));
-  const rankedCaseFor = (source: typeof sources[number]) => {
-    const sourceRefs = z.array(source.passageIds.length ? z.enum(source.passageIds) : id).min(1).max(16);
-    const ownComparison = z.union(comparison.options.map((option) => option.extend({
-      requirementQuote: option.shape.requirementQuote instanceof z.ZodNull ? option.shape.requirementQuote : requestQuotes.element,
-      evidence: comparisonFields.evidence.extend({ sourceRefs: z.array(sourceRefs.element).length(1), requestQuotes: z.array(requestQuotes.element).max(0) }),
-      assessment: comparisonFields.assessment.extend({ sourceRefs, requestQuotes }),
-      implication: comparisonFields.implication.extend({ artifactId: source.artifacts.length ? z.enum(source.artifacts.map((artifact) => artifact.artifactId)) : id }),
-    })));
-    const comparisons = z.array(ownComparison).max(source.passageIds.length ? 24 : 0);
-    const reasons = z.array(artifactFact.extend({
-      sourceRefs: z.array(sourceRefs.element).length(1), kind: z.literal("source_fact"), requestQuotes: z.array(requestQuotes.element).max(0),
-    })).min(1).max(16);
+  const artifactSourceRefs = artifactSourceRefsFor(sources);
+  const scopedClaims = sources.flatMap((item) => caseScopedClaimsFor(requestQuotes, item));
+  const scopedEvidenceRequests = sources.flatMap((item) => caseEvidenceRequestsFor(requestQuotes, artifactSourceRefs, item));
+  const rankedCaseFor = (source: AssessmentCaseSource) => {
+    const ranking = caseRankingFor(requestQuotes, source);
     const caseFields = {
       outcome: caseDraft.shape.outcome,
       artifactWork: z.strictObject(Object.fromEntries(source.artifacts.map((artifact) => [
@@ -424,8 +555,8 @@ export function assessmentDraftSchemaFor(request: string, sources: { caseId: str
       ]))),
     };
     return z.union([
-      z.strictObject({ ...caseFields, tier: z.literal("lead"), state: lead.shape.state, reasons, comparisons }),
-      z.strictObject({ ...caseFields, tier: z.literal("contrast"), state: lead.shape.state, reasons, comparisons }),
+      z.strictObject({ ...caseFields, tier: z.literal("lead"), ...ranking.lead.shape }),
+      z.strictObject({ ...caseFields, tier: z.literal("contrast"), ...ranking.contrast.shape }),
       z.strictObject({ ...caseFields, tier: z.literal("context") }),
     ]);
   };
@@ -484,12 +615,20 @@ export const briefDraftSchema = z.strictObject({
   claims: z.array(claim).max(400),
 });
 
-export function briefDraftSchemaFor(request: string, selected: Selection[], corpus: CorpusSnapshot, assessment: AssessmentResult) {
+interface BriefItemInventoryEntry {
+  key: string;
+  item: Selection;
+  itemIndex: number;
+  refs: Map<string, { caseId: string; artifactId: string; versionId: string; passageId: string }>;
+  schema: z.ZodType;
+}
+
+function briefItemInventoryFor(request: string, selected: Selection[], corpus: CorpusSnapshot, assessment: AssessmentResult): BriefItemInventoryEntry[] {
   if (selected.length === 0) throw new Error("BRIEF_SELECTION_REQUIRED");
   const labels = assessmentPassageIds(corpus);
   const spans = requestSpans(request);
   const goalQuotes = pureAssessmentGoalQuotes(request, assessment.requestRoles);
-  const inventory = selected.map((item, itemIndex) => {
+  return selected.map((item, itemIndex) => {
     const work = assessment.cases.find((candidate) => candidate.caseId === item.caseId)?.artifactWork.find((candidate) => candidate.artifactId === item.artifactId);
     const review = assessment.artifactReviews.find((candidate) => candidate.caseId === item.caseId && candidate.artifactId === item.artifactId);
     if (!work?.disposition || review?.verdict !== "supported" || review.role !== "starting_point" || review.decision.disposition !== work.disposition) throw new Error("BRIEF_CHECKED_DECISION_REQUIRED");
@@ -516,12 +655,55 @@ export function briefDraftSchemaFor(request: string, selected: Selection[], corp
     });
     return { key: `${item.caseId}/${item.artifactId}/${item.versionId}`, item, itemIndex, refs, schema };
   });
+}
+
+// Per-chunk brief draft substage schema: the same per-item wire objects,
+// restricted to the supplied selection chunk. itemIndex (and therefore the
+// server-derived claim ids) stays anchored to the full selection order.
+export function briefItemDraftSchemaFor(
+  request: string,
+  selected: Selection[],
+  chunk: Selection[],
+  corpus: CorpusSnapshot,
+  assessment: AssessmentResult,
+) {
+  const keys = new Set(chunk.map((item) => `${item.caseId}/${item.artifactId}/${item.versionId}`));
+  const chosen = briefItemInventoryFor(request, selected, corpus, assessment).filter(({ key }) => keys.has(key));
+  if (chosen.length !== keys.size) throw new Error("BRIEF_SELECTION_REQUIRED");
+  return z.strictObject({
+    items: z.strictObject(Object.fromEntries(chosen.map(({ key, schema }) => [key, schema]))),
+  });
+}
+
+// Server-side merge of the per-chunk brief draft wires into the exact wire
+// object the monolithic brief draft produces, in selection order.
+export function composeBriefDraftWire(selections: Selection[], itemWires: unknown[]): Record<string, unknown> {
+  const wires = itemWires as { items: Record<string, unknown> }[];
+  const items: Record<string, unknown> = {};
+  for (const item of selections) {
+    const key = `${item.caseId}/${item.artifactId}/${item.versionId}`;
+    const source = wires.find((wire) => wire.items !== null && typeof wire.items === "object" && Object.hasOwn(wire.items, key));
+    if (source !== undefined) items[key] = source.items[key];
+  }
+  return { items };
+}
+
+interface BriefItemWireDecision {
+  disposition: "reuse" | "adapt" | "verify";
+  recommendation: { text: string; sourceRefs: string[] };
+  requestRecommendations: Record<string, { text: string; sourceRefs: string[] } | null>;
+  claims: { text: string; sourceRefs: string[] }[];
+}
+
+export function briefDraftSchemaFor(request: string, selected: Selection[], corpus: CorpusSnapshot, assessment: AssessmentResult) {
+  const inventory = briefItemInventoryFor(request, selected, corpus, assessment);
+  const spans = requestSpans(request);
   return z.strictObject({
     items: z.strictObject(Object.fromEntries(inventory.map(({ key, schema }) => [key, schema]))),
   }).transform(({ items }, ctx) => {
     const claims: z.infer<typeof claim>[] = [];
     const entries = inventory.map(({ key, item, itemIndex, refs }) => {
-      const decision = items[key];
+      const decision = items[key] as BriefItemWireDecision;
       const dispositionClaimId = `brief-${itemIndex}-disposition`;
       const inline = [
         { ...decision.recommendation, kind: "recommendation" as const, requestQuotes: [] as string[] },
@@ -768,6 +950,12 @@ export function reviewSchema(targets: ReviewTargets, request: string) {
       claimReviews: targets.claimIds.map((claimId) => ({ claimId, verdict: claimVerdicts[claimId] })),
     })).pipe(briefSupportReviewSchema);
   }
+  return assessmentReviewSchemaWire(targets, request);
+}
+
+// Shared judgment/decision subschemas for the monolithic review wire and the
+// decomposed per-case/synthesis review substage schemas.
+function reviewSchemaParts(targets: ReviewTargets, request: string) {
   if (!targets.artifacts || (targets.artifacts.length > 0 && (!targets.sourceRefs || !Object.keys(targets.sourceRefs).length))) throw new Error("REVIEW_TARGETS_REQUIRED");
   const verdictIds = new Set(targets.claimIds);
   if (verdictIds.size !== targets.claimIds.length || targets.claimIds.some((claimId) => !id.safeParse(claimId).success)) {
@@ -814,21 +1002,189 @@ export function reviewSchema(targets: ReviewTargets, request: string) {
       z.strictObject({ ...fields, verdict: z.enum(["unsupported", "uncertain"]), reasons: z.array(independentReason).min(1).max(8) }),
     ])];
   })));
-  const requestRoleReview = assessmentRequestRolesFor(request);
-  return z.strictObject({
-    requestRoles: requestRoleReview,
+  return {
+    entries,
+    missingEvidenceJudgment: judgment,
     claimJudgments,
     decisions,
-    missingEvidenceReview: judgment,
-  }).superRefine(({ decisions }, context) => {
-    for (const { key } of entries) {
-      for (const [index, reason] of decisions[key].reasons.entries()) {
-        if (reason.target === "request_constraint" && !reason.requestQuotes[0]?.includes(reason.requirement)) {
-          context.addIssue({ code: "custom", path: ["decisions", key, "reasons", index, "requirement"], message: "An omitted requirement must be an exact part of its cited request span." });
-        }
+    requestRoles: assessmentRequestRolesFor(request),
+  };
+}
+
+function refineReviewDecisionReasons(
+  entries: { key: string }[],
+  decisions: Record<string, { reasons: { target: string; requirement?: string; requestQuotes: string[] }[] }>,
+  context: z.RefinementCtx,
+): void {
+  for (const { key } of entries) {
+    for (const [index, reason] of decisions[key].reasons.entries()) {
+      if (reason.target === "request_constraint" && !reason.requestQuotes[0]?.includes(reason.requirement ?? "")) {
+        context.addIssue({ code: "custom", path: ["decisions", key, "reasons", index, "requirement"], message: "An omitted requirement must be an exact part of its cited request span." });
       }
     }
-  }).transform(({ decisions, claimJudgments, missingEvidenceReview, requestRoles }): z.input<typeof assessmentReviewSchema> => ({
+  }
+}
+
+// Per-case review substage: judges only this case's claim ids and its artifact
+// decisions. requestRoles and missingEvidenceReview belong to the synthesis
+// review, never to a case review.
+export function assessmentCaseReviewSchemaFor(targets: ReviewTargets, request: string) {
+  const parts = reviewSchemaParts(targets, request);
+  return z.strictObject({
+    claimJudgments: parts.claimJudgments,
+    decisions: parts.decisions,
+  }).superRefine(({ decisions }, context) => refineReviewDecisionReasons(parts.entries, decisions, context));
+}
+
+// Synthesis review substage: re-classifies every request span independently,
+// judges the synthesis-owned claims and reviews the whole missing-evidence list.
+export function assessmentSynthesisReviewSchemaFor(targets: ReviewTargets, request: string) {
+  const parts = reviewSchemaParts(targets, request);
+  return z.strictObject({
+    requestRoles: parts.requestRoles,
+    claimJudgments: parts.claimJudgments,
+    missingEvidenceReview: parts.missingEvidenceJudgment,
+  });
+}
+
+// Deterministic partition of the review's claim targets: each case owns the
+// claims its draft structures reference (first owner wins for shared ids);
+// missing-evidence and clarifying claims plus anything unowned by a case go to
+// the synthesis review.
+export function assessmentReviewTargetPartition(
+  draft: AssessmentDraft,
+  targets: ReviewTargets,
+): { caseClaimIds: string[][]; synthesisClaimIds: string[] } {
+  const synthesisOwned = new Set<string>([...(targets.missingEvidenceClaimIds ?? []), ...draft.clarifyingClaimIds]);
+  const seen = new Set<string>();
+  const caseClaimIds = draft.cases.map((item) => {
+    const owned = new Set<string>([
+      ...item.claimIds,
+      ...item.outcomeClaimIds,
+      ...item.artifactWork.flatMap((work) => work.claimIds),
+      ...draft.leads.filter((lead) => lead.caseId === item.caseId).flatMap((lead) => lead.reasonClaimIds),
+      ...draft.contrasts.filter((contrast) => contrast.caseId === item.caseId).flatMap((contrast) => contrast.reasonClaimIds),
+      ...draft.comparisons.filter((row) => row.caseId === item.caseId).flatMap((row) => [row.evidenceClaimId, row.assessmentClaimId, row.implicationClaimId]),
+    ]);
+    const claimIds = targets.claimIds.filter((claimId) => owned.has(claimId) && !synthesisOwned.has(claimId) && !seen.has(claimId));
+    for (const claimId of claimIds) seen.add(claimId);
+    return claimIds;
+  });
+  return { caseClaimIds, synthesisClaimIds: targets.claimIds.filter((claimId) => !seen.has(claimId)) };
+}
+
+// Per-chunk brief review substage: constraint inventory and claim verdicts for
+// that chunk's selected items only. requestRoles belongs to the synthesis
+// review, never to an item review.
+export function briefItemReviewSchemaFor(targets: ReviewTargets, request: string) {
+  const entries = (targets.selections ?? []).map((item) => ({ item, key: `${item.caseId}/${item.artifactId}/${item.versionId}` }));
+  return z.strictObject({
+    constraintQuotes: z.strictObject(Object.fromEntries(entries.map(({ key }) => [
+      key, z.array(requestQuoteIdentity(request)).max(64).transform((quotes) => completeRequestQuotes(request, quotes)),
+    ]))),
+    claimVerdicts: z.strictObject(Object.fromEntries(targets.claimIds.map((claimId) => [
+      claimId, z.enum(["supported", "unsupported", "uncertain"]),
+    ]))),
+  });
+}
+
+// Brief synthesis review substage: the independent per-span request-role
+// classification, the only global part of the brief review wire.
+export function briefSynthesisReviewSchemaFor(request: string) {
+  return z.strictObject({ requestRoles: requestRolesFor(request) });
+}
+
+// Deterministic partition of the brief review's claim targets: every brief
+// claim belongs to exactly one selected item; a chunk review judges the claims
+// of its items. Anything unowned (defensive; the gates reject such drafts) goes
+// to the synthesis review.
+export function briefReviewClaimPartition(
+  draft: BriefDraft,
+  targets: ReviewTargets,
+  chunks: Selection[][],
+): { itemClaimIds: string[][]; synthesisClaimIds: string[] } {
+  const items = [...draft.reuse, ...draft.adapt, ...draft.verify];
+  const seen = new Set<string>();
+  const itemClaimIds = chunks.map((chunk) => {
+    const keys = new Set(chunk.map((item) => `${item.caseId}/${item.artifactId}/${item.versionId}`));
+    const owned = new Set(items
+      .filter((item) => keys.has(`${item.caseId}/${item.artifactId}/${item.versionId}`))
+      .flatMap((item) => item.claimIds));
+    const claimIds = targets.claimIds.filter((claimId) => owned.has(claimId) && !seen.has(claimId));
+    for (const claimId of claimIds) seen.add(claimId);
+    return claimIds;
+  });
+  return { itemClaimIds, synthesisClaimIds: targets.claimIds.filter((claimId) => !seen.has(claimId)) };
+}
+
+// Server-side merge of the decomposed brief review wires into the exact wire
+// object the monolithic brief review produces, in selection/claim order.
+export function composeBriefReviewWire(
+  targets: ReviewTargets,
+  synthesisWire: unknown,
+  itemWires: unknown[],
+): Record<string, unknown> {
+  const synthesis = synthesisWire as { requestRoles: unknown };
+  const wires = itemWires as { constraintQuotes: Record<string, unknown>; claimVerdicts: Record<string, unknown> }[];
+  const constraintQuotes: Record<string, unknown> = {};
+  for (const item of targets.selections ?? []) {
+    const key = `${item.caseId}/${item.artifactId}/${item.versionId}`;
+    const source = wires.find((wire) => Object.hasOwn(wire.constraintQuotes, key));
+    if (source !== undefined) constraintQuotes[key] = source.constraintQuotes[key];
+  }
+  const claimVerdicts: Record<string, unknown> = {};
+  for (const claimId of targets.claimIds) {
+    const source = wires.find((wire) => Object.hasOwn(wire.claimVerdicts, claimId));
+    if (source !== undefined) claimVerdicts[claimId] = source.claimVerdicts[claimId];
+  }
+  return { constraintQuotes, requestRoles: synthesis.requestRoles, claimVerdicts };
+}
+
+// Server-side merge of the decomposed review substage wires into the exact wire
+// object the monolithic assessment review produces. Key order follows
+// targets.claimIds and targets.artifacts (corpus order) so composition is
+// deterministic; missing entries fail the downstream reviewSchema parse.
+export function composeAssessmentReviewWire(
+  targets: ReviewTargets,
+  synthesisWire: unknown,
+  caseWires: unknown[],
+): Record<string, unknown> {
+  const synthesis = synthesisWire as {
+    requestRoles: unknown;
+    claimJudgments: Record<string, unknown>;
+    missingEvidenceReview: unknown;
+  };
+  const wires = caseWires as { claimJudgments: Record<string, unknown>; decisions: Record<string, unknown> }[];
+  const judgmentSources = [...wires.map((wire) => wire.claimJudgments), synthesis.claimJudgments];
+  const claimJudgments: Record<string, unknown> = {};
+  for (const claimId of targets.claimIds) {
+    const source = judgmentSources.find((item) => Object.hasOwn(item, claimId));
+    if (source !== undefined) claimJudgments[claimId] = source[claimId];
+  }
+  const decisions: Record<string, unknown> = {};
+  for (const item of targets.artifacts ?? []) {
+    const key = `${item.caseId}/${item.artifactId}`;
+    const source = wires.find((wire) => Object.hasOwn(wire.decisions, key));
+    if (source !== undefined) decisions[key] = source.decisions[key];
+  }
+  return {
+    requestRoles: synthesis.requestRoles,
+    claimJudgments,
+    decisions,
+    missingEvidenceReview: synthesis.missingEvidenceReview,
+  };
+}
+
+function assessmentReviewSchemaWire(targets: ReviewTargets, request: string) {
+  const parts = reviewSchemaParts(targets, request);
+  const entries = parts.entries;
+  return z.strictObject({
+    requestRoles: parts.requestRoles,
+    claimJudgments: parts.claimJudgments,
+    decisions: parts.decisions,
+    missingEvidenceReview: parts.missingEvidenceJudgment,
+  }).superRefine(({ decisions }, context) => refineReviewDecisionReasons(entries, decisions, context))
+    .transform(({ decisions, claimJudgments, missingEvidenceReview, requestRoles }): z.input<typeof assessmentReviewSchema> => ({
     ...requestRoles,
     missingEvidenceReview: { ...missingEvidenceReview, claimIds: targets.missingEvidenceClaimIds ?? [] },
     artifactReviews: entries.map(({ item, key }) => {
@@ -850,6 +1206,16 @@ export function reviewSchema(targets: ReviewTargets, request: string) {
 }
 
 export type AssessmentOutput = z.infer<typeof assessmentDraftSchema>;
+export type RequestParseOutput = z.infer<ReturnType<typeof assessmentRequestRolesFor>>;
+export type CaseDraftOutput = z.infer<ReturnType<typeof assessmentCaseDraftSchemaFor>>;
+export type SynthesisDraftOutput = z.infer<ReturnType<typeof assessmentSynthesisSchemaFor>>;
+export type CaseReviewOutput = z.infer<ReturnType<typeof assessmentCaseReviewSchemaFor>>;
+export type SynthesisReviewOutput = z.infer<ReturnType<typeof assessmentSynthesisReviewSchemaFor>>;
+export type BriefItemDraftOutput = z.infer<ReturnType<typeof briefItemDraftSchemaFor>>;
+export type BriefItemReviewOutput = z.infer<ReturnType<typeof briefItemReviewSchemaFor>>;
+export type BriefSynthesisReviewOutput = z.infer<ReturnType<typeof briefSynthesisReviewSchemaFor>>;
+export type DraftStageOutput = AssessmentOutput | BriefDraft | RequestParseOutput | CaseDraftOutput | SynthesisDraftOutput
+  | CaseReviewOutput | SynthesisReviewOutput | BriefItemDraftOutput | BriefItemReviewOutput | BriefSynthesisReviewOutput;
 type ArtifactWork = {
   artifactId: string;
   disposition: "reuse" | "adapt" | "verify" | null;

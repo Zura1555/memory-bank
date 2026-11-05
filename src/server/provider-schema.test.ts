@@ -5,10 +5,10 @@ import * as z from "zod";
 import Ajv2020 from "ajv/dist/2020.js";
 import { OPERATION_CHECKS } from "../shared/operations.ts";
 import type { Env } from "./env.ts";
-import { assessmentPassageIds, loadCorpus } from "./corpus.ts";
+import { assessmentPassageIds, loadCorpus, modelCorpus } from "./corpus.ts";
 import { callModel, type ModelStage } from "./model.ts";
-import { assessmentDraftPrompt, assessmentReviewPrompt, briefDraftPrompt, briefReviewPrompt, type StagePrompt } from "./prompts.ts";
-import { assessmentDraftSchema, briefDraftSchema, openRouterSchema, parseAssessmentDraft, reviewSchema, type AssessmentReview, type BriefDraft } from "./schemas.ts";
+import { assessmentCaseSources, assessmentDraftPrompt, assessmentReviewPrompt, briefDraftPrompt, briefReviewPrompt, type StagePrompt } from "./prompts.ts";
+import { assessmentCaseDraftSchemaFor, assessmentCaseReviewSchemaFor, assessmentDraftSchema, assessmentRequestRolesFor, assessmentReviewTargetPartition, assessmentSynthesisReviewSchemaFor, assessmentSynthesisSchemaFor, briefDraftSchema, briefItemDraftSchemaFor, briefItemReviewSchemaFor, briefReviewClaimPartition, briefSynthesisReviewSchemaFor, composeAssessmentDraftWire, composeAssessmentReviewWire, composeBriefDraftWire, composeBriefReviewWire, openRouterSchema, parseAssessmentDraft, reviewSchema, type AssessmentReview, type BriefDraft, type ReviewTargets } from "./schemas.ts";
 import { buildCheckedAssessment, buildCheckedBrief, revalidateAssessment, revalidateBrief, validateAssessmentDraft, validateArtifactReview, validateBriefDraft, validateSupportReview } from "./gates.ts";
 import { validateSelections } from "./selections.ts";
 import { isSourceHistoryQualification } from "./source-history.ts";
@@ -854,4 +854,238 @@ test("all four production stages emit strict provider-subset schemas without wea
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("decomposed assessment stage schemas stay within the strict provider subset", async () => {
+  const corpus = await corpusFixture();
+  const request = "Verify 450 records within six hours, only after terminal status. Assess whether named read-only access for five business days is supported, and keep that access window to five business days. Describe prior adapter outcomes.";
+  const labels = assessmentPassageIds(corpus);
+  const sources = assessmentCaseSources(modelCorpus(corpus, labels));
+  checkProviderSubset(openRouterSchema("request_parse", assessmentRequestRolesFor(request)).json_schema.schema);
+  for (const source of sources) {
+    checkProviderSubset(openRouterSchema("case_draft", assessmentCaseDraftSchemaFor(request, source)).json_schema.schema);
+  }
+  checkProviderSubset(openRouterSchema("synthesis_draft", assessmentSynthesisSchemaFor(request, sources)).json_schema.schema);
+});
+
+test("decomposed substage outputs compose into the monolithic wire shape", async () => {
+  const corpus = await corpusFixture();
+  const request = "Check 10 records within one hour. Describe prior adapter outcomes.";
+  const labels = assessmentPassageIds(corpus);
+  const sources = assessmentCaseSources(modelCorpus(corpus, labels));
+  const spans = requestSpans(request);
+  const rolesWire = Object.fromEntries(spans.map((span) => [span.spanId, { role: "constraint", dimensions: ["scale"] }]));
+  assert.doesNotThrow(() => assessmentRequestRolesFor(request).parse(rolesWire));
+  const caseWires = sources.map((source) => ({
+    outcome: "unknown",
+    artifactWork: Object.fromEntries(source.artifacts.map((artifact) => [artifact.artifactId, {
+      disposition: null, operation: null, historicalEvidence: [artifact.passageIds[0]], obligations: [], checks: {},
+    }])),
+    claims: [{
+      claimId: `${source.caseId}-fact`, caseId: source.caseId, kind: "source_fact", outcomeEvidence: false,
+      sourceRefs: [source.passageIds[0]], requestQuotes: [], dependsOnClaimIds: [],
+    }],
+  }));
+  caseWires.forEach((wire, index) => assert.doesNotThrow(() => assessmentCaseDraftSchemaFor(request, sources[index]).parse(wire)));
+  const synthesisWire = {
+    assessmentGoals: Object.fromEntries(spans.map((span, index) => [span.spanId,
+      index === 1 ? { text: "Prior outcomes are recorded in the cited passage.", sourceRefs: [sources[0].passageIds[0]] } : null])),
+    leads: Object.fromEntries(sources.map((source) => [source.caseId, null])),
+    contrasts: Object.fromEntries(sources.map((source) => [source.caseId, null])),
+    clarifyingClaimIds: [],
+    missingEvidenceRequests: [],
+    claims: [{
+      claimId: `${sources[0].caseId}-interp`, caseId: sources[0].caseId, kind: "interpretation", outcomeEvidence: false,
+      sourceRefs: [sources[0].passageIds[0]], requestQuotes: [spans[0].spanId], dependsOnClaimIds: [],
+    }],
+  };
+  assert.doesNotThrow(() => assessmentSynthesisSchemaFor(request, sources).parse(synthesisWire));
+  const composed = composeAssessmentDraftWire(request, sources, rolesWire, caseWires, synthesisWire);
+  assert.equal(composed.claimSourceIndex.get(`${sources[3].caseId}-fact`), 3);
+  assert.equal(composed.claimSourceIndex.get(`${sources[0].caseId}-interp`), sources.length);
+  const wire = {
+    requestConstraints: {
+      product_version: [], environment: [], scale: spans.map((span) => span.spanId), identity_access: [], recovery_operations: [],
+    },
+    assessmentGoals: synthesisWire.assessmentGoals,
+    cases: Object.fromEntries(sources.map((source, index) => [source.caseId, {
+      outcome: caseWires[index].outcome, artifactWork: caseWires[index].artifactWork, tier: "context",
+    }])),
+    clarifyingClaimIds: [],
+    missingEvidenceRequests: [],
+    claims: [...caseWires.flatMap((item) => item.claims), ...synthesisWire.claims],
+  };
+  const prompt = assessmentDraftPrompt(request, corpus);
+  assert.deepEqual(prompt.responseSchema!.parse(composed.wire), prompt.responseSchema!.parse(wire));
+  const conflicted = { ...synthesisWire, leads: { ...synthesisWire.leads, [sources[0].caseId]: { state: "useful", reasons: [], comparisons: [] } }, contrasts: { ...synthesisWire.contrasts, [sources[0].caseId]: { state: "partial", reasons: [], comparisons: [] } } };
+  assert.throws(() => composeAssessmentDraftWire(request, sources, rolesWire, caseWires, conflicted), /ASSESSMENT_COMPOSE_TIER_CONFLICT/);
+});
+
+// Synthetic review targets shared by the decomposed-review contract tests.
+function reviewTargetsFixture(request: string): { targets: ReviewTargets; wire: {
+  requestRoles: Record<string, { role: string; dimensions: string[] }>;
+  claimJudgments: Record<string, { verdict: string; reason: null }>;
+  decisions: Record<string, { disposition: string | null; role: string; verdict: string; reasons: unknown[] }>;
+  missingEvidenceReview: { verdict: string; reason: null };
+} } {
+  const ref = (caseId: string, artifactId: string, passageId: string) => ({ caseId, artifactId, versionId: `${artifactId}-v1`, passageId });
+  const targets: ReviewTargets = {
+    missingEvidenceClaimIds: ["missing-evidence-1"],
+    claimIds: [
+      "case-1-fact", "case-1-obligation-1", "outcome-1",
+      "case-2-fact", "comparison-1-evidence",
+      "missing-evidence-1", "assessment-goal-1", "clarifying-1",
+    ],
+    artifacts: [
+      {
+        caseId: "case-1", artifactId: "art-1", disposition: "adapt", operation: "api_adapter",
+        claimIds: { history: ["case-1-fact"], adaptation: [], check: [], obligation: ["case-1-obligation-1"] },
+      },
+      {
+        caseId: "case-2", artifactId: "art-2", disposition: null, operation: null,
+        claimIds: { history: ["case-2-fact"], adaptation: [], check: [], obligation: [] },
+      },
+    ],
+    sourceRefs: { e1: ref("case-1", "art-1", "p-1"), e2: ref("case-2", "art-2", "p-2") },
+  };
+  const supported = { verdict: "supported", reason: null };
+  const spans = requestSpans(request);
+  const wire = {
+    requestRoles: Object.fromEntries(spans.map((span) => [span.spanId, { role: "constraint", dimensions: ["scale"] }])),
+    claimJudgments: Object.fromEntries(targets.claimIds.map((claimId) => [claimId, { ...supported }])),
+    decisions: Object.fromEntries((targets.artifacts ?? []).map((item) => [
+      `${item.caseId}/${item.artifactId}`,
+      { disposition: item.disposition, role: "starting_point", verdict: "supported", reasons: [] },
+    ])),
+    missingEvidenceReview: { ...supported },
+  };
+  return { targets, wire };
+}
+
+test("decomposed assessment review schemas stay within the strict provider subset and compose into the monolithic wire", () => {
+  const request = "Check 10 records within one hour. Describe prior adapter outcomes.";
+  const { targets, wire } = reviewTargetsFixture(request);
+  const draft = {
+    cases: [
+      { caseId: "case-1", claimIds: ["case-1-fact", "missing-evidence-1"], outcomeClaimIds: ["outcome-1"], artifactWork: [{ artifactId: "art-1", claimIds: ["case-1-obligation-1", "disposition-1"], blockerClaimIds: [], verificationClaimIds: [], dispositionClaimId: "disposition-1" }] },
+      { caseId: "case-2", claimIds: ["case-2-fact"], outcomeClaimIds: [], artifactWork: [{ artifactId: "art-2", claimIds: [], blockerClaimIds: [], verificationClaimIds: [], dispositionClaimId: "disposition-2" }] },
+    ],
+    leads: [], contrasts: [],
+    comparisons: [{ caseId: "case-1", evidenceClaimId: "comparison-1-evidence", assessmentClaimId: "comparison-1-assessment", implicationClaimId: "comparison-1-implication" }],
+    clarifyingClaimIds: ["clarifying-1"],
+    missingEvidenceRequests: [{ claimId: "missing-evidence-1", caseId: "case-1", artifactId: "art-1" }],
+  };
+  const partition = assessmentReviewTargetPartition(draft as never, targets);
+  assert.deepEqual(partition.caseClaimIds, [
+    ["case-1-fact", "case-1-obligation-1", "outcome-1", "comparison-1-evidence"],
+    ["case-2-fact"],
+  ]);
+  assert.deepEqual(partition.synthesisClaimIds, ["missing-evidence-1", "assessment-goal-1", "clarifying-1"]);
+  assert.deepEqual(
+    [...partition.caseClaimIds.flat(), ...partition.synthesisClaimIds].sort(),
+    [...targets.claimIds].sort(),
+    "every reviewed claim is judged by exactly one substage",
+  );
+  const caseTargets: ReviewTargets[] = draft.cases.map((item, index) => ({
+    claimIds: partition.caseClaimIds[index],
+    artifacts: (targets.artifacts ?? []).filter((artifact) => artifact.caseId === item.caseId),
+    sourceRefs: Object.fromEntries(Object.entries(targets.sourceRefs ?? {}).filter(([, ref]) => ref.caseId === item.caseId)),
+  }));
+  const synthesisTargets: ReviewTargets = {
+    claimIds: partition.synthesisClaimIds,
+    missingEvidenceClaimIds: targets.missingEvidenceClaimIds,
+    artifacts: [],
+    sourceRefs: targets.sourceRefs,
+  };
+  for (const slice of caseTargets) {
+    checkProviderSubset(openRouterSchema("case_review", assessmentCaseReviewSchemaFor(slice, request)).json_schema.schema);
+  }
+  checkProviderSubset(openRouterSchema("synthesis_review", assessmentSynthesisReviewSchemaFor(synthesisTargets, request)).json_schema.schema);
+  const caseWires = caseTargets.map((slice) => ({
+    claimJudgments: Object.fromEntries(slice.claimIds.map((claimId) => [claimId, wire.claimJudgments[claimId]])),
+    decisions: Object.fromEntries((slice.artifacts ?? []).map((item) => [
+      `${item.caseId}/${item.artifactId}`, wire.decisions[`${item.caseId}/${item.artifactId}`],
+    ])),
+  }));
+  const synthesisWire = {
+    requestRoles: wire.requestRoles,
+    claimJudgments: Object.fromEntries(synthesisTargets.claimIds.map((claimId) => [claimId, wire.claimJudgments[claimId]])),
+    missingEvidenceReview: wire.missingEvidenceReview,
+  };
+  for (const [index, caseWire] of caseWires.entries()) {
+    assert.doesNotThrow(() => assessmentCaseReviewSchemaFor(caseTargets[index], request).parse(caseWire));
+  }
+  assert.doesNotThrow(() => assessmentSynthesisReviewSchemaFor(synthesisTargets, request).parse(synthesisWire));
+  const composed = composeAssessmentReviewWire(targets, synthesisWire, caseWires);
+  assert.deepEqual(
+    reviewSchema(targets, request).parse(composed),
+    reviewSchema(targets, request).parse(wire),
+    "composed per-case + synthesis review wires must equal the monolithic review wire",
+  );
+});
+
+test("decomposed brief stage schemas stay within the strict provider subset and compose into monolithic wires", async () => {
+  const corpus = await corpusFixture();
+  const artifacts = [...new Map([...corpus.passages.values()].map((passage) => [
+    `${passage.caseId}/${passage.artifactId}/${passage.versionId}`, passage,
+  ])).values()];
+  const seenCases = new Set<string>();
+  const picked = artifacts.filter((artifact) => !seenCases.has(artifact.caseId) && seenCases.add(artifact.caseId));
+  const [first, second] = picked;
+  const request = "Check 10 records within one hour. Describe prior adapter outcomes.";
+  const work = (artifact: typeof first, disposition: "adapt" | "reuse", index: number) => ({
+    artifactId: artifact.artifactId, disposition, claimIds: [], blockerClaimIds: [], verificationClaimIds: [], dispositionClaimId: `d-${index}`,
+  });
+  const reviewFor = (artifact: typeof first, disposition: "adapt" | "reuse") => ({
+    caseId: artifact.caseId, artifactId: artifact.artifactId, role: "starting_point", verdict: "supported", reasons: [], claimFindings: [],
+    decision: { disposition, operation: "api_adapter", historicalEvidence: [{ caseId: artifact.caseId, artifactId: artifact.artifactId, versionId: artifact.versionId, passageId: artifact.passageId }], requestQuotes: [], adaptations: [], checks: [], obligations: [] },
+  });
+  const assessment = {
+    cases: [
+      { caseId: first.caseId, claimIds: [], outcomeClaimIds: [], artifactWork: [work(first, "adapt", 1)] },
+      { caseId: second.caseId, claimIds: [], outcomeClaimIds: [], artifactWork: [work(second, "reuse", 2)] },
+    ],
+    leads: [], contrasts: [], comparisons: [], nextActions: [], clarifyingClaimIds: [], assessmentGoals: [],
+    artifactReviews: [reviewFor(first, "adapt"), reviewFor(second, "reuse")],
+    claims: [], missingEvidenceRequests: [],
+  };
+  const selections = [first, second].map((artifact) => ({
+    caseId: artifact.caseId, artifactId: artifact.artifactId, versionId: artifact.versionId, passageIds: [artifact.passageId],
+  }));
+  const chunks = [selections.slice(0, 1), selections.slice(1)];
+  for (const chunk of chunks) {
+    checkProviderSubset(openRouterSchema("brief_item_draft", briefItemDraftSchemaFor(request, selections, chunk, corpus, assessment as never)).json_schema.schema);
+  }
+  checkProviderSubset(openRouterSchema("brief_synthesis_review", briefSynthesisReviewSchemaFor(request)).json_schema.schema);
+  const claimIds = ["brief-0-disposition", "brief-0-fact-0", "brief-1-disposition"];
+  const reviewTargets: ReviewTargets = { claimIds, selections };
+  const partition = briefReviewClaimPartition(
+    { reuse: [], adapt: [{ caseId: first.caseId, artifactId: first.artifactId, versionId: first.versionId, disposition: "adapt", dispositionClaimId: "brief-0-disposition", claimIds: ["brief-0-disposition", "brief-0-fact-0"] }, { caseId: second.caseId, artifactId: second.artifactId, versionId: second.versionId, disposition: "reuse", dispositionClaimId: "brief-1-disposition", claimIds: ["brief-1-disposition"] }], verify: [], claims: [] } as never,
+    reviewTargets,
+    chunks,
+  );
+  assert.deepEqual(partition.itemClaimIds, [["brief-0-disposition", "brief-0-fact-0"], ["brief-1-disposition"]]);
+  assert.deepEqual(partition.synthesisClaimIds, []);
+  const itemReviewTargets: ReviewTargets[] = chunks.map((chunk, index) => ({ claimIds: partition.itemClaimIds[index], selections: chunk }));
+  for (const slice of itemReviewTargets) {
+    checkProviderSubset(openRouterSchema("brief_item_review", briefItemReviewSchemaFor(slice, request)).json_schema.schema);
+  }
+  // Composed draft/review wires must equal the monolithic wires byte-for-byte.
+  const monolithDraftWire = { items: Object.fromEntries(selections.map((item) => [`${item.caseId}/${item.artifactId}/${item.versionId}`, { disposition: "adapt", recommendation: { text: "rec", sourceRefs: [] }, requestRecommendations: {}, claims: [] }])) };
+  const chunkWires = chunks.map((chunk) => ({ items: Object.fromEntries(chunk.map((item) => [`${item.caseId}/${item.artifactId}/${item.versionId}`, monolithDraftWire.items[`${item.caseId}/${item.artifactId}/${item.versionId}`]])) }));
+  assert.deepEqual(composeBriefDraftWire(selections, chunkWires), monolithDraftWire);
+  const monolithReviewWire = {
+    constraintQuotes: Object.fromEntries(selections.map((item) => [`${item.caseId}/${item.artifactId}/${item.versionId}`, []])),
+    requestRoles: { "quote-0": "constraint" },
+    claimVerdicts: Object.fromEntries(claimIds.map((claimId) => [claimId, "supported"])),
+  };
+  const itemReviewWires = chunks.map((chunk, index) => ({
+    constraintQuotes: Object.fromEntries(chunk.map((item) => [`${item.caseId}/${item.artifactId}/${item.versionId}`, []])),
+    claimVerdicts: Object.fromEntries(partition.itemClaimIds[index].map((claimId) => [claimId, "supported"])),
+  }));
+  assert.deepEqual(
+    composeBriefReviewWire(reviewTargets, { requestRoles: monolithReviewWire.requestRoles }, itemReviewWires),
+    monolithReviewWire,
+    "composed item + synthesis review wires must equal the monolithic review wire",
+  );
 });

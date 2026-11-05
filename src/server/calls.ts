@@ -6,7 +6,58 @@ import { ModelCallError, callModel, modelConfig, type ModelConfig, type ModelRep
 import type { RepairIssue, RepairPlan } from "./repair.ts";
 import type { StagePrompt } from "./prompts.ts";
 
-export type ModelCallIndex = 1 | 2 | 3 | 4;
+export type ModelCallIndex = number;
+
+// Call-index scheme per phase. The assessment decomposes into request_parse,
+// one case_draft and case_review per corpus case, plus synthesis draft/review
+// calls; the brief decomposes into per-chunk item drafts and reviews plus a
+// synthesis review. Indexes 20-31 stay unassigned; repair re-dispatch and the
+// post-repair review re-run share the fixed high slots 32/33.
+export const ASSESSMENT_REQUEST_PARSE = 1;
+export const CASE_DRAFT_BASE = 2;
+export const ASSESSMENT_SYNTHESIS = 10;
+export const CASE_REVIEW_BASE = 11;
+export const ASSESSMENT_REVIEW = 19;
+export const ASSESSMENT_REPAIR = 32;
+export const ASSESSMENT_REPAIR_REVIEW = 33;
+export const BRIEF_ITEM_DRAFT_BASE = 1;
+export const BRIEF_ITEM_REVIEW_BASE = 9;
+export const BRIEF_SYNTHESIS_REVIEW = 17;
+export const BRIEF_REPAIR_DRAFT = 32;
+export const BRIEF_REPAIR_REVIEW = 33;
+
+export interface PhaseCallScheme {
+  // Base calls occupy 1..maxBaseIndex; anything above is a repair slot.
+  // maxBaseIndex is the synthesis review, the recorded "review" attempt.
+  maxBaseIndex: ModelCallIndex;
+  repairDraftIndex: ModelCallIndex;
+  repairReviewIndex: ModelCallIndex;
+  draftStages: readonly ModelStage[];
+  reviewStage: ModelStage;
+}
+
+export const ASSESSMENT_CALLS: PhaseCallScheme = {
+  maxBaseIndex: ASSESSMENT_REVIEW,
+  repairDraftIndex: ASSESSMENT_REPAIR,
+  repairReviewIndex: ASSESSMENT_REPAIR_REVIEW,
+  draftStages: ["request_parse", "case_draft", "synthesis_draft", "assessment_draft", "case_review", "synthesis_review", "assessment_review"],
+  reviewStage: "assessment_review",
+};
+export const BRIEF_CALLS: PhaseCallScheme = {
+  maxBaseIndex: BRIEF_SYNTHESIS_REVIEW,
+  repairDraftIndex: BRIEF_REPAIR_DRAFT,
+  repairReviewIndex: BRIEF_REPAIR_REVIEW,
+  draftStages: ["brief_draft", "brief_item_draft", "brief_item_review", "brief_synthesis_review", "brief_review"],
+  reviewStage: "brief_review",
+};
+
+export function phaseCallScheme(phase: WorkflowParams["phase"]): PhaseCallScheme {
+  return phase === "assessment" ? ASSESSMENT_CALLS : BRIEF_CALLS;
+}
+
+function isRepairIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
+  return callIndex === scheme.repairDraftIndex || callIndex === scheme.repairReviewIndex;
+}
 
 interface BegunAttempt {
   attemptId: string;
@@ -59,11 +110,15 @@ export class ReconciliationRequired extends Error {
 
 async function beginAttempt(
   client: PoolClient, params: WorkflowParams, callIndex: ModelCallIndex, stage: ModelStage, env: Env,
+  scheme: PhaseCallScheme = phaseCallScheme(params.phase),
 ): Promise<BegunAttempt> {
-  if (callIndex >= 3) {
-    const draftStage = params.phase === "assessment" ? "assessment_draft" : "brief_draft";
-    const reviewStage = params.phase === "assessment" ? "assessment_review" : "brief_review";
-    if ((callIndex === 3 && stage !== draftStage) || (callIndex === 4 && stage !== reviewStage)) {
+  const repair = isRepairIndex(callIndex, scheme);
+  if (!Number.isInteger(callIndex) || callIndex < 1 || (callIndex > scheme.maxBaseIndex && !repair)) {
+    throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
+  }
+  if (repair) {
+    if ((callIndex === scheme.repairDraftIndex && !scheme.draftStages.includes(stage))
+      || (callIndex === scheme.repairReviewIndex && stage !== scheme.reviewStage)) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
     const control = await client.query<{ active_attempt_id: string | null }>(
@@ -79,10 +134,10 @@ async function beginAttempt(
     [params.attemptId, params.jobId, params.phase],
   );
   if (!reservation.rowCount) {
-    if (callIndex >= 3) throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
+    if (repair) throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     throw new ReconciliationRequired(params.attemptId);
   }
-  if (callIndex >= 3) {
+  if (repair) {
     const job = await client.query<{ expires_at: Date; phase_state: string }>(
       `SELECT expires_at, ${params.phase === "assessment" ? "assessment_state" : "brief_state"} AS phase_state
        FROM jobs WHERE id = $1 FOR UPDATE`,
@@ -93,7 +148,7 @@ async function beginAttempt(
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
   }
-  const repair = callIndex >= 3 ? await client.query<{
+  const repairRecord = repair ? await client.query<{
     phase: string;
     plan_json: RepairPlan | null;
     draft_attempt_id: string;
@@ -103,8 +158,8 @@ async function beginAttempt(
      WHERE job_id = $1 AND reservation_id = $2 FOR UPDATE`,
     [params.jobId, params.attemptId],
   ) : null;
-  if (callIndex >= 3 && (Number(reservation.rows[0].amount_micro_usd) !== REPAIRED_RESERVATION_MICRO_USD
-    || repair?.rows[0]?.phase !== params.phase || !repair.rows[0].plan_json)) {
+  if (repair && (Number(reservation.rows[0].amount_micro_usd) !== REPAIRED_RESERVATION_MICRO_USD
+    || repairRecord?.rows[0]?.phase !== params.phase || !repairRecord.rows[0].plan_json)) {
     throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
   }
   const existing = await client.query<{ id: string; state: string; result_json: StageOutput | null }>(
@@ -120,7 +175,18 @@ async function beginAttempt(
   }
   const config = modelConfig(env);
   const profileHash = modelProfileHash(config);
-  if (callIndex >= 3) {
+  if (!repair) {
+    const spent = await client.query<{ state: string; usage: unknown }>(
+      "SELECT state, usage FROM model_attempts WHERE reservation_id = $1",
+      [params.attemptId],
+    );
+    const phaseSpend = spent.rows.filter((item) => item.state === "complete" || item.state === "invalid")
+      .reduce((total, item) => total + (knownCostMicroUsd(item.usage) ?? 0), 0);
+    if (!Number.isSafeInteger(phaseSpend) || phaseSpend >= Number(reservation.rows[0].amount_micro_usd)) {
+      throw new ModelCallError("PHASE_SPEND_EXHAUSTED", null, false);
+    }
+  }
+  if (repair) {
     const attempts = await client.query<{
       id: string;
       reservation_id: string;
@@ -139,31 +205,32 @@ async function beginAttempt(
       item.state === "prepared" || item.state === "dispatching" || item.state === "uncertain"
       || knownCostMicroUsd(item.usage) === null);
     if (unresolved) throw new ReconciliationRequired(unresolved.id);
-    const repairRecord = repair?.rows[0];
-    const trigger = repairRecord ? attempts.rows.find((item) => item.id === repairRecord.draft_attempt_id) : null;
-    const triggerReview = repairRecord?.review_attempt_id
-      ? attempts.rows.find((item) => item.id === repairRecord.review_attempt_id) : null;
-    const repairDraft = previous.find((item) => item.reservation_id === params.attemptId && item.call_index === 3);
+    const record = repairRecord?.rows[0];
+    const trigger = record ? attempts.rows.find((item) => item.id === record.draft_attempt_id) : null;
+    const triggerReview = record?.review_attempt_id
+      ? attempts.rows.find((item) => item.id === record.review_attempt_id) : null;
+    const repairDraft = previous.find((item) => item.reservation_id === params.attemptId && item.call_index === scheme.repairDraftIndex);
     if (attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index > callIndex)
       || previous.some((item) => item.state !== "complete" && item.state !== "invalid")
-      || !repairRecord || !trigger || trigger.reservation_id !== params.attemptId
-      || trigger.phase !== params.phase || trigger.call_index !== 1 || trigger.requested_model !== config.model
+      || !record || !trigger || trigger.reservation_id !== params.attemptId
+      || trigger.phase !== params.phase || trigger.call_index < 1 || trigger.call_index > scheme.maxBaseIndex
+      || trigger.requested_model !== config.model
       || trigger.model_profile_sha256 !== profileHash
-      || (repairRecord.review_attempt_id === null
-        ? attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index === 2)
+      || (record.review_attempt_id === null
+        ? attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index === scheme.maxBaseIndex && item.id !== trigger.id)
         : !triggerReview || triggerReview.reservation_id !== params.attemptId
-          || triggerReview.phase !== params.phase || triggerReview.call_index !== 2 || triggerReview.state !== "complete")) {
+          || triggerReview.phase !== params.phase || triggerReview.call_index !== scheme.maxBaseIndex || triggerReview.state !== "complete")) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
-    if (callIndex === 4 && (!repairDraft || repairDraft.state !== "complete"
+    if (callIndex === scheme.repairReviewIndex && (!repairDraft || repairDraft.state !== "complete"
       || repairDraft.requested_model !== config.model || repairDraft.model_profile_sha256 !== profileHash
       || knownCostMicroUsd(repairDraft.usage) === null)) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
     const phaseSpend = previous.filter((item) => item.reservation_id === params.attemptId)
       .reduce((total, item) => total + knownCostMicroUsd(item.usage)!, 0);
-    if (!Number.isSafeInteger(phaseSpend) || phaseSpend >= REPAIRED_RESERVATION_MICRO_USD) {
-      throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
+    if (!Number.isSafeInteger(phaseSpend) || phaseSpend >= Number(reservation.rows[0].amount_micro_usd)) {
+      throw new ModelCallError("PHASE_SPEND_EXHAUSTED", null, false);
     }
   }
   const id = randomUUID();
@@ -181,13 +248,14 @@ export async function runPaidStage(
   callIndex: ModelCallIndex,
   stage: ModelStage,
   prompt: StagePrompt,
+  scheme: PhaseCallScheme = phaseCallScheme(params.phase),
 ): Promise<string> {
   const pool = database(env);
   const begun = await pool.connect();
   let attempt: BegunAttempt;
   try {
     await begun.query("BEGIN");
-    attempt = await beginAttempt(begun, params, callIndex, stage, env);
+    attempt = await beginAttempt(begun, params, callIndex, stage, env, scheme);
     await begun.query("COMMIT");
   } catch (error) {
     await begun.query("ROLLBACK").catch(() => undefined);
@@ -244,7 +312,7 @@ export async function runPaidStage(
     if (state === "uncertain") throw new ReconciliationRequired(attempt.attemptId, code);
     throw error;
   }
-  const unknownRepairCost = callIndex >= 3 && !hasKnownReportedCost(reply.usage);
+  const unknownRepairCost = isRepairIndex(callIndex, scheme) && !hasKnownReportedCost(reply.usage);
 
   try {
     const updated = await pool.query(
@@ -381,15 +449,18 @@ export async function claimJobRepair(
     const unresolved = attempts.rows.find((item) =>
       item.state === "prepared" || item.state === "dispatching" || item.state === "uncertain" || knownCostMicroUsd(item.usage) === null);
     if (unresolved) throw new ReconciliationRequired(unresolved.id);
-    if (attempts.rows.some((item) => item.call_index > 2
+    const scheme = phaseCallScheme(params.phase);
+    if (attempts.rows.some((item) => item.call_index > scheme.maxBaseIndex
       || (item.state !== "complete" && item.state !== "invalid"))
-      || !draft || draft.reservation_id !== params.attemptId || draft.phase !== params.phase || draft.call_index !== 1
+      || !draft || draft.reservation_id !== params.attemptId || draft.phase !== params.phase
+      || draft.call_index < 1 || draft.call_index > scheme.maxBaseIndex
       || (draft.state !== "complete" && draft.state !== "invalid")
       || draft.model_profile_sha256 !== modelProfileHash(modelConfig(env))
       || (reviewAttemptId !== null && (!review || review.reservation_id !== params.attemptId
-        || review.phase !== params.phase || review.call_index !== 2 || review.state !== "complete"))
+        || review.phase !== params.phase || review.call_index !== scheme.maxBaseIndex || review.state !== "complete"))
       || (review != null && review.model_profile_sha256 !== draft.model_profile_sha256)
-      || (reviewAttemptId === null && attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index === 2))) {
+      || (reviewAttemptId === null && attempts.rows.some((item) => item.reservation_id === params.attemptId
+        && item.call_index === scheme.maxBaseIndex && item.id !== draftAttemptId))) {
       return "exhausted";
     }
 

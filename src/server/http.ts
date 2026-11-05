@@ -12,6 +12,7 @@ import { searchPassages } from "./search.ts";
 import { modelConfig } from "./model.ts";
 import { attachmentRequest, createUpload, createUrlUpload, deleteUpload, limitUploads, listUploads, searchUploads, updateUpload, uploadDetail, uploadOriginal, uploadOwner } from "./uploads.ts";
 import type { SourceIndexStatus } from "../shared/uploads.ts";
+import { publishPendingOutbox } from "./outbox.ts";
 import {
   operatorBudgetSchema,
   operatorReconciliationSchema,
@@ -303,7 +304,9 @@ app.post("/api/operator/reconciliations", async (c) => {
   requireOperator(c.env, c.req.header("Authorization") ?? null);
   const body = operatorReconciliationSchema.safeParse(await readJsonBody(c.req.raw));
   if (!body.success) throw new HttpFailure(400, "INVALID_REQUEST");
-  return c.json(await reconcileReservation(c.env, body.data));
+  const result = await reconcileReservation(c.env, body.data);
+  c.executionCtx.waitUntil(publishPendingOutbox(c.env).catch(() => console.error("Memory Bank outbox delivery will retry.")));
+  return c.json(result);
 });
 
 app.notFound((c) => {

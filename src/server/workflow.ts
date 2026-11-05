@@ -4,22 +4,46 @@ import type { AssessmentResult, Selection } from "../shared/protocol.ts";
 import type { Env, WorkflowParams, UploadWorkflowParams } from "./env.ts";
 import { database, transaction } from "./db.ts";
 import { loadCorpus, type CorpusSnapshot } from "./corpus.ts";
-import { claimJobRepair, loadStageAttempt, runPaidStage, ReconciliationRequired, type ModelCallIndex } from "./calls.ts";
+import {
+  claimJobRepair, loadStageAttempt, runPaidStage, ReconciliationRequired, phaseCallScheme,
+  ASSESSMENT_REQUEST_PARSE, CASE_DRAFT_BASE, ASSESSMENT_SYNTHESIS,
+  CASE_REVIEW_BASE, ASSESSMENT_REVIEW,
+  BRIEF_ITEM_DRAFT_BASE, BRIEF_ITEM_REVIEW_BASE, BRIEF_SYNTHESIS_REVIEW,
+  type ModelCallIndex, type PhaseCallScheme,
+} from "./calls.ts";
 import { ModelCallError, type ModelStage, type StageOutput } from "./model.ts";
 import { PAID_STEP_TIMEOUT_SECONDS } from "./model-deadlines.ts";
 import {
+  assessmentCaseDraftPrompt,
+  assessmentCaseReviewPrompt,
+  assessmentCaseSources,
   assessmentDraftPrompt,
+  assessmentRequestParsePrompt,
   assessmentReviewPrompt,
+  assessmentSynthesisPrompt,
+  assessmentSynthesisReviewPrompt,
   briefDraftPrompt,
+  briefItemDraftPrompt,
+  briefItemReviewPrompt,
   briefReviewPrompt,
+  briefSynthesisReviewPrompt,
 } from "./prompts.ts";
 import type { StagePrompt } from "./prompts.ts";
 import {
+  assessmentReviewTargetPartition,
+  briefReviewClaimPartition,
+  composeAssessmentDraftWire,
+  composeAssessmentReviewWire,
+  composeBriefDraftWire,
+  composeBriefReviewWire,
   parseAssessmentDraft,
   assessmentReviewSchema,
   briefDraftSchema,
   briefSupportReviewSchema,
+  reviewSchema,
 } from "./schemas.ts";
+import type { AssessmentDraft, BriefDraft, CaseDraftOutput, RequestParseOutput } from "./schemas.ts";
+import { assessmentPassageIds, modelCorpus } from "./corpus.ts";
 import {
   buildCheckedAssessment,
   buildCheckedBrief,
@@ -31,6 +55,7 @@ import {
   validateArtifactReview,
   revalidateAssessment,
 } from "./gates.ts";
+import { publishPendingOutbox } from "./outbox.ts";
 import { validateSelections } from "./selections.ts";
 import {
   assessmentRepairPlan, briefRepairPlan, schemaRepairPlan, repairPrompt, expandRepairPatch, assertRepairScope, assertRepairAccepted, type RepairPlan,
@@ -149,7 +174,7 @@ function failureCode(error: unknown): { code: string; uncertain: boolean } {
 
 async function paidStep(
   env: Env, params: WorkflowParams, step: WorkflowStep, name: string,
-  callIndex: ModelCallIndex, stage: ModelStage, prompt: StagePrompt,
+  callIndex: ModelCallIndex, stage: ModelStage, prompt: StagePrompt, scheme: PhaseCallScheme,
 ): Promise<string> {
   const outcome = await step.do(name, {
     retries: { limit: 0, delay: "1 second" },
@@ -157,7 +182,7 @@ async function paidStep(
     sensitive: "output",
   }, async () => {
     try {
-      return { attemptId: await runPaidStage(env, params, callIndex, stage, prompt) };
+      return { attemptId: await runPaidStage(env, params, callIndex, stage, prompt, scheme) };
     } catch (error) {
       return { failure: failureCode(error) };
     }
@@ -166,82 +191,373 @@ async function paidStep(
   return outcome.attemptId;
 }
 
-async function checkedPhase<Draft, Checked>(
+async function admitRepair(
+  env: Env, params: WorkflowParams, step: WorkflowStep, name: string,
+  draftAttemptId: string, reviewAttemptId: string | null, plan: RepairPlan,
+): Promise<void> {
+  const admission = await step.do(name, {
+    retries: { limit: 0, delay: "1 second" }, sensitive: "output",
+  }, async () => {
+    try { return { value: await claimJobRepair(env, params, draftAttemptId, reviewAttemptId, plan) }; }
+    catch (error) { return { failure: failureCode(error) }; }
+  });
+  if (admission.failure) {
+    if (admission.failure.uncertain) throw new ReconciliationRequired(params.attemptId);
+    throw new ModelCallError(admission.failure.code, null, false);
+  }
+  if (admission.value !== "claimed") {
+    throw new ModelCallError(admission.value === "exhausted" ? "REPAIR_EXHAUSTED" : "REPAIR_CREDIT_EXHAUSTED", null, false);
+  }
+}
+
+function requireEvidenceForRepair(corpus: CorpusSnapshot): void {
+  for (const availability of corpus.caseAvailability.values()) {
+    if (availability !== "available") {
+      throw new GateFailure("REPAIR_EVIDENCE_UNAVAILABLE", "Repair requires complete verified original evidence.");
+    }
+  }
+}
+
+interface SubstageDraft {
+  attemptId: string;
+  output: StageOutput;
+  wire: unknown;
+}
+
+// One draft substage call plus its bounded same-stage re-dispatch when the
+// billed response lands schema-invalid. Returns the provider wire (raw output,
+// or the expanded repair patch) for server-side composition.
+async function substageCall(
   env: Env,
   params: WorkflowParams,
   step: WorkflowStep,
-  prompt: StagePrompt,
   corpus: CorpusSnapshot,
-  parseDraft: (output: StageOutput) => Draft,
-  prepareReview: (draft: Draft) => StagePrompt,
-  check: (draft: Draft, output: StageOutput, reviewPrompt: StagePrompt, repairedPlan: RepairPlan | null) => { checked: Checked; plan: RepairPlan | null },
-): Promise<Checked> {
-  const draftStage = `${params.phase}_draft` as ModelStage;
-  const reviewStage = `${params.phase}_review` as ModelStage;
+  name: string,
+  callIndex: ModelCallIndex,
+  stage: ModelStage,
+  prompt: StagePrompt,
+  scheme: PhaseCallScheme,
+): Promise<SubstageDraft> {
+  const attemptId = await paidStep(env, params, step, name, callIndex, stage, prompt, scheme);
+  const attempt = await loadStageAttempt(env, attemptId);
+  if (attempt.state !== "invalid") {
+    if (attempt.output === null) throw new Error("SUBSTAGE_OUTPUT_UNAVAILABLE");
+    return { attemptId, output: attempt.output, wire: attempt.rawOutput };
+  }
+  const plan = schemaRepairPlan(attempt.issues, attempt.rawOutput);
+  requireEvidenceForRepair(corpus);
+  await admitRepair(env, params, step, `${params.phase}-substage-repair-admission-${callIndex}`, attemptId, null, plan);
+  const repairAttemptId = await paidStep(
+    env, params, step, `${params.phase}-substage-repair-draft`, scheme.repairDraftIndex, stage,
+    repairPrompt(prompt, attempt.rawOutput, plan), scheme,
+  );
+  const repaired = await loadStageAttempt(env, repairAttemptId);
+  if (repaired.usage.reportedCostUsd === null) throw new ReconciliationRequired(repairAttemptId);
+  if (repaired.state === "invalid" || repaired.output === null) throw new ModelCallError("REPAIR_REJECTED", null, false);
+  const wire = expandRepairPatch(prompt, attempt.rawOutput, plan, repaired.rawOutput);
+  assertRepairScope(attempt.rawOutput, wire, plan);
+  return { attemptId, output: repaired.output, wire };
+}
+
+// The assessment draft is decomposed into request_parse, one case_draft per
+// corpus case and a synthesis_draft; the server composes their provider wires
+// into the monolithic wire shape, then runs the unchanged review/check/repair
+// pipeline on the composed result. The synthesis attempt doubles as the repair
+// trigger for composed-draft repairs because the composed wire has no single
+// producing attempt (claimSourceIndex tracks per-claim provenance).
+async function checkedAssessmentPhase(
+  env: Env,
+  params: WorkflowParams,
+  step: WorkflowStep,
+  request: string,
+  corpus: CorpusSnapshot,
+): Promise<AssessmentResult> {
+  const scheme = phaseCallScheme(params.phase);
+  const labels = assessmentPassageIds(corpus);
+  const context = modelCorpus(corpus, labels);
+  const sources = assessmentCaseSources(context);
+  const draftPrompt = assessmentDraftPrompt(request, corpus);
+  const wireSchema = draftPrompt.responseSchema!;
+  const parseWire = (wire: unknown): StageOutput => {
+    try {
+      return wireSchema.parse(wire);
+    } catch {
+      throw new Error("ASSESSMENT_COMPOSITION_INVALID");
+    }
+  };
   await setStage(env, params, "drafting");
-  let draftAttemptId = await paidStep(env, params, step, `${params.phase}-draft`, 1, draftStage, prompt);
+  const requestParse = await substageCall(
+    env, params, step, corpus, `${params.phase}-request-parse`,
+    ASSESSMENT_REQUEST_PARSE, "request_parse", assessmentRequestParsePrompt(request), scheme,
+  );
+  const parsedRequest = requestParse.output as RequestParseOutput;
+  const cases: SubstageDraft[] = [];
+  for (const [index, source] of sources.entries()) {
+    cases.push(await substageCall(
+      env, params, step, corpus, `${params.phase}-case-${index}`, CASE_DRAFT_BASE + index, "case_draft",
+      assessmentCaseDraftPrompt(request, context[index], source, parsedRequest), scheme,
+    ));
+  }
+  const synthesis = await substageCall(
+    env, params, step, corpus, `${params.phase}-synthesis`, ASSESSMENT_SYNTHESIS, "synthesis_draft",
+    assessmentSynthesisPrompt(request, context, sources, parsedRequest, Object.fromEntries(
+      sources.map((source, index) => [source.caseId, cases[index].output as CaseDraftOutput]),
+    )), scheme,
+  );
+  const composed = composeAssessmentDraftWire(
+    request, sources, requestParse.wire, cases.map((item) => item.wire), synthesis.wire,
+  );
+  // Per-claim provenance: which substage call authored each composed claim.
+  const claimProvenance = new Map<string, number>([...composed.claimSourceIndex].map(([claimId, index]) => [
+    claimId, index < sources.length ? CASE_DRAFT_BASE + index : ASSESSMENT_SYNTHESIS,
+  ]));
+  void claimProvenance;
+  let composedWire: unknown = composed.wire;
+  let composedOutput = parseWire(composedWire);
+  const check = (draft: AssessmentDraft, invalidRefs: Set<string>, output: StageOutput, reviewPrompt: StagePrompt, repairedPlan: RepairPlan | null) => {
+    const review = assessmentReviewSchema.parse(output);
+    const verdicts = validateSupportReview(draft.claims.filter((claim) => reviewPrompt.reviewTargets!.claimIds.includes(claim.claimId)), review);
+    const artifactRoles = validateArtifactReview(draft, review);
+    const checked = buildCheckedAssessment(draft, verdicts, invalidRefs, corpus, artifactRoles, {
+      request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview, requestRoles: review.requestRoles,
+    });
+    if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
+    return { checked, plan: assessmentRepairPlan(request, corpus, draft, review, checked) };
+  };
   let repaired = false;
   let repairScope: { original: unknown; plan: RepairPlan } | null = null;
   while (true) {
-    const attempt = await loadStageAttempt(env, draftAttemptId);
-    if (repaired && attempt.usage.reportedCostUsd === null) throw new ReconciliationRequired(draftAttemptId);
-    if (repairScope) assertRepairScope(repairScope.original,
-      expandRepairPatch(prompt, repairScope.original, repairScope.plan, attempt.rawOutput), repairScope.plan);
-    let draft: Draft | undefined;
+    let draft: AssessmentDraft | undefined;
+    let invalidRefs: Set<string> | undefined;
     let plan: RepairPlan | null = null;
     let reviewAttemptId: string | null = null;
-    if (attempt.state === "invalid") {
-      plan = schemaRepairPlan(attempt.issues, attempt.rawOutput);
-    } else {
-      try {
-        draft = parseDraft(attempt.output!);
-      } catch (error) {
-        if (!(error instanceof ZodError)) throw error;
-        // Normalized error paths are not identities in the original provider wire.
-        plan = schemaRepairPlan(error.issues.map(({ path, message }) => ({
-          path: path.filter((part): part is string | number => typeof part !== "symbol"), message,
-        })));
-      }
+    try {
+      const parsed = parseAssessmentDraft(composedOutput, corpus);
+      const refs = validateAssessmentDraft(parsed, request, corpus);
+      draft = parsed;
+      invalidRefs = refs;
+    } catch (error) {
+      if (!(error instanceof ZodError)) throw error;
+      // Normalized error paths are not identities in the original provider wire.
+      plan = schemaRepairPlan(error.issues.map(({ path, message }) => ({
+        path: path.filter((part): part is string | number => typeof part !== "symbol"), message,
+      })));
     }
     if (draft !== undefined) {
       await setStage(env, params, "reference_check");
-      const reviewPrompt = prepareReview(draft);
+      const reviewPrompt = assessmentReviewPrompt(request, corpus, draft);
       await setStage(env, params, "support_review");
-      reviewAttemptId = await paidStep(
-        env, params, step, `${params.phase}-${repaired ? "repair-" : ""}support-review`,
-        repaired ? 4 : 2, reviewStage, reviewPrompt,
-      );
-      const review = await loadStageAttempt(env, reviewAttemptId);
-      if (repaired && review.usage.reportedCostUsd === null) throw new ReconciliationRequired(reviewAttemptId);
-      if (!review.output || review.state !== "complete") throw new GateFailure("INVALID_REVIEW", "Independent review must be complete.");
-      const evaluated = check(draft, review.output, reviewPrompt, repairScope?.plan ?? null);
+      let reviewOutput: StageOutput;
+      if (repaired) {
+        // The post-repair review re-runs monolithically at the fixed 33 slot:
+        // the earlier substage indexes already hold cached rows for the
+        // pre-repair draft and cannot re-dispatch against the repaired one.
+        reviewAttemptId = await paidStep(
+          env, params, step, `${params.phase}-repair-support-review`,
+          scheme.repairReviewIndex, "assessment_review", reviewPrompt, scheme,
+        );
+        const review = await loadStageAttempt(env, reviewAttemptId);
+        if (review.usage.reportedCostUsd === null) throw new ReconciliationRequired(reviewAttemptId);
+        if (!review.output || review.state !== "complete") throw new GateFailure("INVALID_REVIEW", "Independent review must be complete.");
+        reviewOutput = review.output;
+      } else {
+        const targets = reviewPrompt.reviewTargets!;
+        const partition = assessmentReviewTargetPartition(draft, targets);
+        const reviewContext = modelCorpus(corpus);
+        const caseReviews: SubstageDraft[] = [];
+        for (const [index, caseItem] of draft.cases.entries()) {
+          const caseContext = reviewContext.find((item) => item.caseId === caseItem.caseId);
+          if (!caseContext) throw new Error("ASSESSMENT_REVIEW_COMPOSITION_INVALID");
+          caseReviews.push(await substageCall(
+            env, params, step, corpus, `${params.phase}-case-review-${index}`,
+            CASE_REVIEW_BASE + index, "case_review",
+            assessmentCaseReviewPrompt(request, corpus, caseContext, draft, index, partition.caseClaimIds[index]), scheme,
+          ));
+        }
+        // The synthesis review is the recorded review attempt: it sits at
+        // maxBaseIndex and re-classifies the request independently.
+        const synthesisReview = await substageCall(
+          env, params, step, corpus, `${params.phase}-synthesis-review`,
+          ASSESSMENT_REVIEW, "synthesis_review",
+          assessmentSynthesisReviewPrompt(request, corpus, draft, partition.synthesisClaimIds), scheme,
+        );
+        reviewAttemptId = synthesisReview.attemptId;
+        try {
+          reviewOutput = reviewSchema(targets, request).parse(
+            composeAssessmentReviewWire(targets, synthesisReview.wire, caseReviews.map((item) => item.wire)),
+          );
+        } catch (error) {
+          if (error instanceof ZodError) throw new Error("ASSESSMENT_REVIEW_COMPOSITION_INVALID");
+          throw error;
+        }
+      }
+      const evaluated = check(draft, invalidRefs!, reviewOutput, reviewPrompt, repairScope?.plan ?? null);
       plan = evaluated.plan;
       if (plan === null) return evaluated.checked;
     }
     if (repaired) throw new ModelCallError("REPAIR_REJECTED", null, false);
     if (plan === null) throw new ModelCallError("REPAIR_NOT_ACTIONABLE", null, false);
-    for (const availability of corpus.caseAvailability.values()) {
-      if (availability !== "available") throw new GateFailure("REPAIR_EVIDENCE_UNAVAILABLE", "Repair requires complete verified original evidence.");
-    }
-    const plannedRepair = plan;
-    const admission = await step.do(`${params.phase}-repair-admission`, {
-      retries: { limit: 0, delay: "1 second" }, sensitive: "output",
-    }, async () => {
-      try { return { value: await claimJobRepair(env, params, draftAttemptId, reviewAttemptId, plannedRepair) }; }
-      catch (error) { return { failure: failureCode(error) }; }
-    });
-    if (admission.failure) {
-      if (admission.failure.uncertain) throw new ReconciliationRequired(params.attemptId);
-      throw new ModelCallError(admission.failure.code, null, false);
-    }
-    if (admission.value !== "claimed") {
-      throw new ModelCallError(admission.value === "exhausted" ? "REPAIR_EXHAUSTED" : "REPAIR_CREDIT_EXHAUSTED", null, false);
-    }
-    repairScope = { original: attempt.rawOutput, plan };
+    requireEvidenceForRepair(corpus);
+    await admitRepair(env, params, step, `${params.phase}-repair-admission`, synthesis.attemptId, reviewAttemptId, plan);
+    repairScope = { original: composedWire, plan };
     await setStage(env, params, "drafting");
-    draftAttemptId = await paidStep(
-      env, params, step, `${params.phase}-repair-draft`, 3, draftStage, repairPrompt(prompt, attempt.rawOutput, plan),
+    const repairAttemptId = await paidStep(
+      env, params, step, `${params.phase}-repair-draft`, scheme.repairDraftIndex, "assessment_draft",
+      repairPrompt(draftPrompt, composedWire, plan), scheme,
     );
+    const repairAttempt = await loadStageAttempt(env, repairAttemptId);
+    if (repairAttempt.usage.reportedCostUsd === null) throw new ReconciliationRequired(repairAttemptId);
+    if (repairAttempt.state === "invalid") throw new ModelCallError("REPAIR_REJECTED", null, false);
+    const repairedWire = expandRepairPatch(draftPrompt, composedWire, plan, repairAttempt.rawOutput);
+    assertRepairScope(composedWire, repairedWire, plan);
+    composedWire = repairedWire;
+    composedOutput = parseWire(composedWire);
+    repaired = true;
+  }
+}
+
+// The brief draft is decomposed into per-chunk item drafts and the review into
+// per-chunk item reviews plus one synthesis review owning requestRoles. A
+// literal per-selection split cannot fit the 1-31 base window below the fixed
+// 32/33 repair slots (up to 32 selections would need 65 calls), so selections
+// are chunked deterministically in order — bounded output per call and at most
+// 17 base calls. The last item-draft attempt is the repair trigger because the
+// composed wire has no single producing attempt; the synthesis review is the
+// recorded review attempt (it sits at maxBaseIndex).
+const BRIEF_CHUNK_SIZE = 4;
+
+async function checkedBriefPhase(
+  env: Env,
+  params: WorkflowParams,
+  step: WorkflowStep,
+  request: string,
+  selections: Selection[],
+  corpus: CorpusSnapshot,
+  assessment: AssessmentResult,
+): Promise<object> {
+  const scheme = phaseCallScheme(params.phase);
+  const draftPrompt = briefDraftPrompt(request, selections, corpus, assessment);
+  const wireSchema = draftPrompt.responseSchema!;
+  const parseWire = (wire: unknown): StageOutput => {
+    try {
+      return wireSchema.parse(wire);
+    } catch {
+      throw new Error("BRIEF_COMPOSITION_INVALID");
+    }
+  };
+  const chunks: Selection[][] = [];
+  for (let index = 0; index < selections.length; index += BRIEF_CHUNK_SIZE) {
+    chunks.push(selections.slice(index, index + BRIEF_CHUNK_SIZE));
+  }
+  if (chunks.length * 2 + 1 > scheme.maxBaseIndex) throw new Error("BRIEF_SUBSTAGE_INDEX_EXHAUSTED");
+  await setStage(env, params, "drafting");
+  const itemDrafts: SubstageDraft[] = [];
+  for (const [index, chunk] of chunks.entries()) {
+    itemDrafts.push(await substageCall(
+      env, params, step, corpus, `${params.phase}-item-draft-${index}`,
+      BRIEF_ITEM_DRAFT_BASE + index, "brief_item_draft",
+      briefItemDraftPrompt(request, selections, chunk, corpus, assessment), scheme,
+    ));
+  }
+  let composedWire: unknown = composeBriefDraftWire(selections, itemDrafts.map((item) => item.wire));
+  let composedOutput = parseWire(composedWire);
+  const draftTriggerAttemptId = itemDrafts[itemDrafts.length - 1]!.attemptId;
+  const check = (draft: BriefDraft, invalidRefs: Set<string>, output: StageOutput, repairedPlan: RepairPlan | null) => {
+    const review = briefSupportReviewSchema.parse(output);
+    const verdicts = validateSupportReview(draft.claims, review);
+    const checked = buildCheckedBrief(draft, verdicts, invalidRefs, {
+      request,
+      constraintReviews: withAssessmentConstraintFloor(review.constraintReviews, assessment, request),
+      assessment,
+      requestRoles: review.requestRoles,
+    });
+    if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
+    return { checked, plan: briefRepairPlan(request, corpus, assessment, selections, draft, review, checked) };
+  };
+  let repaired = false;
+  let repairScope: { original: unknown; plan: RepairPlan } | null = null;
+  while (true) {
+    let draft: BriefDraft | undefined;
+    let invalidRefs: Set<string> | undefined;
+    let plan: RepairPlan | null = null;
+    let reviewAttemptId: string | null = null;
+    try {
+      const parsed = briefDraftSchema.parse(composedOutput);
+      const refs = validateBriefDraft(parsed, request, selections, corpus);
+      draft = parsed;
+      invalidRefs = refs;
+    } catch (error) {
+      if (!(error instanceof ZodError)) throw error;
+      // Normalized error paths are not identities in the original provider wire.
+      plan = schemaRepairPlan(error.issues.map(({ path, message }) => ({
+        path: path.filter((part): part is string | number => typeof part !== "symbol"), message,
+      })));
+    }
+    if (draft !== undefined) {
+      await setStage(env, params, "reference_check");
+      const reviewPrompt = briefReviewPrompt(request, selections, corpus, assessment, draft);
+      await setStage(env, params, "support_review");
+      let reviewOutput: StageOutput;
+      if (repaired) {
+        // Post-repair review re-runs monolithically at the fixed 33 slot, like
+        // the assessment: substage indexes already hold cached pre-repair rows.
+        reviewAttemptId = await paidStep(
+          env, params, step, `${params.phase}-repair-support-review`,
+          scheme.repairReviewIndex, "brief_review", reviewPrompt, scheme,
+        );
+        const review = await loadStageAttempt(env, reviewAttemptId);
+        if (review.usage.reportedCostUsd === null) throw new ReconciliationRequired(reviewAttemptId);
+        if (!review.output || review.state !== "complete") throw new GateFailure("INVALID_REVIEW", "Independent review must be complete.");
+        reviewOutput = review.output;
+      } else {
+        const targets = reviewPrompt.reviewTargets!;
+        const partition = briefReviewClaimPartition(draft, targets, chunks);
+        const itemReviews: SubstageDraft[] = [];
+        for (const [index, chunk] of chunks.entries()) {
+          itemReviews.push(await substageCall(
+            env, params, step, corpus, `${params.phase}-item-review-${index}`,
+            BRIEF_ITEM_REVIEW_BASE + index, "brief_item_review",
+            briefItemReviewPrompt(request, selections, chunk, corpus, assessment, draft, partition.itemClaimIds[index]), scheme,
+          ));
+        }
+        // The synthesis review (requestRoles only) is the recorded review
+        // attempt; it sits at maxBaseIndex.
+        const synthesisReview = await substageCall(
+          env, params, step, corpus, `${params.phase}-synthesis-review`,
+          BRIEF_SYNTHESIS_REVIEW, "brief_synthesis_review",
+          briefSynthesisReviewPrompt(request, selections, corpus, assessment, draft), scheme,
+        );
+        reviewAttemptId = synthesisReview.attemptId;
+        try {
+          reviewOutput = reviewSchema(targets, request).parse(
+            composeBriefReviewWire(targets, synthesisReview.wire, itemReviews.map((item) => item.wire)),
+          );
+        } catch (error) {
+          if (error instanceof ZodError) throw new Error("BRIEF_REVIEW_COMPOSITION_INVALID");
+          throw error;
+        }
+      }
+      const evaluated = check(draft, invalidRefs!, reviewOutput, repairScope?.plan ?? null);
+      plan = evaluated.plan;
+      if (plan === null) return evaluated.checked;
+    }
+    if (repaired) throw new ModelCallError("REPAIR_REJECTED", null, false);
+    if (plan === null) throw new ModelCallError("REPAIR_NOT_ACTIONABLE", null, false);
+    requireEvidenceForRepair(corpus);
+    await admitRepair(env, params, step, `${params.phase}-repair-admission`, draftTriggerAttemptId, reviewAttemptId, plan);
+    repairScope = { original: composedWire, plan };
+    await setStage(env, params, "drafting");
+    const repairAttemptId = await paidStep(
+      env, params, step, `${params.phase}-repair-draft`, scheme.repairDraftIndex, "brief_draft",
+      repairPrompt(draftPrompt, composedWire, plan), scheme,
+    );
+    const repairAttempt = await loadStageAttempt(env, repairAttemptId);
+    if (repairAttempt.usage.reportedCostUsd === null) throw new ReconciliationRequired(repairAttemptId);
+    if (repairAttempt.state === "invalid") throw new ModelCallError("REPAIR_REJECTED", null, false);
+    const repairedWire = expandRepairPatch(draftPrompt, composedWire, plan, repairAttempt.rawOutput);
+    assertRepairScope(composedWire, repairedWire, plan);
+    composedWire = repairedWire;
+    composedOutput = parseWire(composedWire);
     repaired = true;
   }
 }
@@ -268,50 +584,18 @@ export class MemoryBankWorkflow extends WorkflowEntrypoint<Env, WorkflowParams |
       const corpus = await loadCorpus(this.env);
       if (corpus.manifest.corpusVersion !== job.corpus_version || corpus.manifestSha256 !== job.corpus_sha256) throw new Error("CORPUS_CHANGED");
       if (params.phase === "assessment") {
-        const request = job.request_text;
-        const checked = await checkedPhase(
-          this.env, params, step, assessmentDraftPrompt(request, corpus), corpus,
-          (output) => {
-            const draft = parseAssessmentDraft(output, corpus);
-            return { draft, invalidRefs: validateAssessmentDraft(draft, request, corpus) };
-          },
-          ({ draft }) => assessmentReviewPrompt(request, corpus, draft),
-          ({ draft, invalidRefs }, output, reviewPrompt, repairedPlan) => {
-            const review = assessmentReviewSchema.parse(output);
-            const verdicts = validateSupportReview(draft.claims.filter((claim) => reviewPrompt.reviewTargets!.claimIds.includes(claim.claimId)), review);
-            const artifactRoles = validateArtifactReview(draft, review);
-            const checked = buildCheckedAssessment(draft, verdicts, invalidRefs, corpus, artifactRoles, {
-              request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview, requestRoles: review.requestRoles,
-            });
-            if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
-            return { checked, plan: assessmentRepairPlan(request, corpus, draft, review, checked) };
-          },
-        );
+        const checked = await checkedAssessmentPhase(this.env, params, step, job.request_text, corpus);
         await finishPhase(this.env, params, checked);
+        try { await publishPendingOutbox(this.env); } catch {}
       } else {
         if (job.assessment_state !== "ready" || !job.assessment_result || !job.brief_selections?.length) throw new Error("BRIEF_PREREQUISITE_MISSING");
         const request = job.request_text;
         const selections = job.brief_selections;
         const assessment = revalidateAssessment(job.assessment_result, request, corpus);
         validateSelections(selections, assessment, corpus);
-        const checked = await checkedPhase(
-          this.env, params, step, briefDraftPrompt(request, selections, corpus, assessment), corpus,
-          (output) => {
-            const draft = briefDraftSchema.parse(output);
-            return { draft, invalidRefs: validateBriefDraft(draft, request, selections, corpus) };
-          },
-          ({ draft }) => briefReviewPrompt(request, selections, corpus, assessment, draft),
-          ({ draft, invalidRefs }, output, _reviewPrompt, repairedPlan) => {
-            const review = briefSupportReviewSchema.parse(output);
-            const verdicts = validateSupportReview(draft.claims, review);
-            const checked = buildCheckedBrief(draft, verdicts, invalidRefs, {
-              request, constraintReviews: withAssessmentConstraintFloor(review.constraintReviews, assessment, request), assessment, requestRoles: review.requestRoles,
-            });
-            if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
-            return { checked, plan: briefRepairPlan(request, corpus, assessment, selections, draft, review, checked) };
-          },
-        );
+        const checked = await checkedBriefPhase(this.env, params, step, request, selections, corpus, assessment);
         await finishPhase(this.env, params, checked);
+        try { await publishPendingOutbox(this.env); } catch {}
       }
     } catch (error) {
       const reportedFailure = failureCode(error);
@@ -324,6 +608,7 @@ export class MemoryBankWorkflow extends WorkflowEntrypoint<Env, WorkflowParams |
         console.error("Memory Bank workflow status could not be committed.");
         throw new Error("WORKFLOW_STATUS_COMMIT_FAILED");
       }
+      try { await publishPendingOutbox(this.env); } catch {}
       if (failure.uncertain) return;
     }
   }

@@ -2,11 +2,14 @@ import * as z from "zod";
 import type { Env } from "./env.ts";
 import type { RepairIssue } from "./repair.ts";
 import { assessmentDraftSchema, briefDraftSchema, openRouterSchema, reviewSchema } from "./schemas.ts";
-import type { AssessmentOutput, AssessmentReview, BriefDraft, SupportReview } from "./schemas.ts";
+import type { AssessmentOutput, AssessmentReview, BriefDraft, BriefItemDraftOutput, BriefItemReviewOutput, BriefSynthesisReviewOutput, CaseDraftOutput, CaseReviewOutput, RequestParseOutput, SupportReview, SynthesisDraftOutput, SynthesisReviewOutput } from "./schemas.ts";
 import type { StagePrompt } from "./prompts.ts";
 import { MODEL_REQUEST_TIMEOUT_MS } from "./model-deadlines.ts";
 
-export type ModelStage = "assessment_draft" | "assessment_review" | "brief_draft" | "brief_review";
+export type ModelStage = "assessment_draft" | "assessment_review" | "brief_draft" | "brief_review"
+  | "request_parse" | "case_draft" | "synthesis_draft"
+  | "case_review" | "synthesis_review"
+  | "brief_item_draft" | "brief_item_review" | "brief_synthesis_review";
 
 export interface ModelUsage {
   promptTokens: number | null;
@@ -200,6 +203,16 @@ function resultSchema(stage: ModelStage, prompt: StagePrompt) {
   switch (stage) {
     case "assessment_draft": return prompt.responseSchema ?? assessmentDraftSchema;
     case "brief_draft": return prompt.responseSchema ?? briefDraftSchema;
+    case "request_parse":
+    case "case_draft":
+    case "synthesis_draft":
+    case "case_review":
+    case "synthesis_review":
+    case "brief_item_draft":
+    case "brief_item_review":
+    case "brief_synthesis_review":
+      if (!prompt.responseSchema) throw new ModelCallError("MODEL_RESPONSE_SCHEMA_UNAVAILABLE", null, false);
+      return prompt.responseSchema;
     case "assessment_review":
     case "brief_review":
       if (!prompt.reviewTargets || (stage === "assessment_review") !== (prompt.reviewTargets.artifacts !== undefined)
@@ -210,7 +223,10 @@ function resultSchema(stage: ModelStage, prompt: StagePrompt) {
   }
 }
 
-export type StageOutput = AssessmentOutput | AssessmentReview | BriefDraft | SupportReview;
+export type StageOutput = AssessmentOutput | AssessmentReview | BriefDraft | SupportReview
+  | RequestParseOutput | CaseDraftOutput | SynthesisDraftOutput
+  | CaseReviewOutput | SynthesisReviewOutput
+  | BriefItemDraftOutput | BriefItemReviewOutput | BriefSynthesisReviewOutput;
 
 function knownReportedCost(usage: ModelUsage | null): usage is ModelUsage & { reportedCostUsd: number } {
   return usage !== null && typeof usage.reportedCostUsd === "number"
@@ -226,7 +242,10 @@ function sanitizedIssues(error: z.ZodError): RepairIssue[] {
 }
 
 function setRepairableDraft(error: ModelCallError, stage: ModelStage, usage: ModelUsage | null, output: unknown, issues: RepairIssue[]): void {
-  if ((stage === "assessment_draft" || stage === "brief_draft") && knownReportedCost(usage)) {
+  if ((stage === "assessment_draft" || stage === "brief_draft"
+    || stage === "request_parse" || stage === "case_draft" || stage === "synthesis_draft"
+    || stage === "case_review" || stage === "synthesis_review"
+    || stage === "brief_item_draft" || stage === "brief_item_review" || stage === "brief_synthesis_review") && knownReportedCost(usage)) {
     error.repairableDraft = { output, issues };
   }
 }
@@ -341,13 +360,13 @@ export async function callModel(env: Env, stage: ModelStage, prompt: StagePrompt
         || data.output.some((item) => item.type !== "message" && item.type !== "reasoning")
         || messages.length !== 1 || message.role !== "assistant" || message.status !== "completed"
         || !message.content?.length || message.content.some((part) => part.type !== "output_text" || typeof part.text !== "string")) {
-        throw new ModelCallError("MODEL_OUTPUT_INCOMPLETE_OR_REFUSED", response.status, true, "output_validation");
+        throw new ModelCallError("MODEL_OUTPUT_INCOMPLETE_OR_REFUSED", response.status, !knownReportedCost(usage), "output_validation");
       }
       const rawContent = message.content.map((part) => part.text).join("");
       try {
         decoded = JSON.parse(rawContent);
       } catch {
-        throw new ModelCallError("MODEL_OUTPUT_INVALID_JSON", response.status, true, "output_validation");
+        throw new ModelCallError("MODEL_OUTPUT_INVALID_JSON", response.status, !knownReportedCost(usage), "output_validation");
       }
     } else if (config.api === "messages") {
       const envelope = anthropicResponseSchema.safeParse(body);
@@ -364,7 +383,7 @@ export async function callModel(env: Env, stage: ModelStage, prompt: StagePrompt
       };
       const tools = data.content.filter((block) => block.type === "tool_use");
       if (data.stop_reason !== "tool_use" || tools.length !== 1 || tools[0].name !== "submit_result") {
-        throw new ModelCallError("MODEL_OUTPUT_INCOMPLETE_OR_REFUSED", response.status, true, "output_validation");
+        throw new ModelCallError("MODEL_OUTPUT_INCOMPLETE_OR_REFUSED", response.status, !knownReportedCost(usage), "output_validation");
       }
       decoded = tools[0].input;
     } else {
@@ -381,12 +400,12 @@ export async function callModel(env: Env, stage: ModelStage, prompt: StagePrompt
         returnedModel: data.model ?? null,
         provider: data.provider ?? new URL(config.url).host,
       };
-      if (!choice) throw new ModelCallError("MODEL_OUTPUT_CHOICE_MISSING", response.status, true, "output_validation");
-      if (choice.message?.refusal) throw new ModelCallError("MODEL_OUTPUT_REFUSED", response.status, true, "output_validation");
-      if (choice.finish_reason === "content_filter") throw new ModelCallError("MODEL_OUTPUT_CONTENT_FILTERED", response.status, true, "output_validation");
-      if (choice.finish_reason === "length") throw new ModelCallError("MODEL_OUTPUT_TOKEN_LIMIT", response.status, true, "output_validation");
-      if (choice.finish_reason !== "stop") throw new ModelCallError("MODEL_OUTPUT_NOT_STOPPED", response.status, true, "output_validation");
-      if (typeof choice.message?.content !== "string") throw new ModelCallError("MODEL_OUTPUT_CONTENT_MISSING", response.status, true, "output_validation");
+      if (!choice) throw new ModelCallError("MODEL_OUTPUT_CHOICE_MISSING", response.status, !knownReportedCost(usage), "output_validation");
+      if (choice.message?.refusal) throw new ModelCallError("MODEL_OUTPUT_REFUSED", response.status, !knownReportedCost(usage), "output_validation");
+      if (choice.finish_reason === "content_filter") throw new ModelCallError("MODEL_OUTPUT_CONTENT_FILTERED", response.status, !knownReportedCost(usage), "output_validation");
+      if (choice.finish_reason === "length") throw new ModelCallError("MODEL_OUTPUT_TOKEN_LIMIT", response.status, !knownReportedCost(usage), "output_validation");
+      if (choice.finish_reason !== "stop") throw new ModelCallError("MODEL_OUTPUT_NOT_STOPPED", response.status, !knownReportedCost(usage), "output_validation");
+      if (typeof choice.message?.content !== "string") throw new ModelCallError("MODEL_OUTPUT_CONTENT_MISSING", response.status, !knownReportedCost(usage), "output_validation");
       const rawContent = choice.message.content;
       try {
         decoded = JSON.parse(rawContent);

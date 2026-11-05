@@ -600,9 +600,8 @@ test("unusable output retains reported usage and distinguishes safe failure cond
       }), (error: unknown) => {
         assert.ok(error instanceof ModelCallError);
         assert.equal(error.code, scenario.code);
-        const completedValidationFailure = scenario.code === "MODEL_OUTPUT_INVALID_JSON" || scenario.code === "MODEL_OUTPUT_SCHEMA_INVALID";
-        assert.equal(error.uncertain, "unpriced" in scenario || !completedValidationFailure,
-          "Only completed priced validation failures are terminal; unknown or incomplete responses remain uncertain.");
+        assert.equal(error.uncertain, "unpriced" in scenario,
+          "A completed priced terminal envelope is a known dispatch outcome; unpriced responses remain uncertain.");
         assert.equal(error.generationId, "gen-unusable-output");
         assert.equal(error.failurePhase, "output_validation");
         assert.deepEqual(error.usage, {
@@ -617,6 +616,35 @@ test("unusable output retains reported usage and distinguishes safe failure cond
       });
       assert.equal(requests, 1);
     }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a priced token-limit envelope is a certain failure that lets the workflow release its lock", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return Response.json({
+      id: "gen-token-limit", model: "openai/gpt-6-luna", provider: "OpenAI",
+      choices: [{ finish_reason: "length", message: { content: "{\"partial" } }],
+      usage: { prompt_tokens: 100, completion_tokens: 16_384, cost: 0.02 },
+    });
+  };
+  try {
+    await assert.rejects(callModel({ OPENROUTER_API_KEY: "local-test-only" } as Env, "assessment_draft", {
+      instructions: "Synthetic token limit check", untrustedData: {},
+    }), (error: unknown) => {
+      assert.ok(error instanceof ModelCallError);
+      assert.equal(error.code, "MODEL_OUTPUT_TOKEN_LIMIT");
+      assert.equal(error.uncertain, false,
+        "A complete HTTP 200 envelope with a reported finite cost is a known dispatch outcome: the attempt is failed, not uncertain.");
+      assert.equal(error.usage?.reportedCostUsd, 0.02);
+      assert.equal(error.failurePhase, "output_validation");
+      return true;
+    });
+    assert.equal(requests, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }
