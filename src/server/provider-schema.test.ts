@@ -895,14 +895,14 @@ test("decomposed substage outputs compose into the monolithic wire shape", async
     clarifyingClaimIds: [],
     missingEvidenceRequests: [],
     claims: [{
-      claimId: `${sources[0].caseId}-interp`, caseId: sources[0].caseId, kind: "interpretation", outcomeEvidence: false,
+      claimId: "synth-interp", caseId: sources[0].caseId, kind: "interpretation", outcomeEvidence: false,
       sourceRefs: [sources[0].passageIds[0]], requestQuotes: [spans[0].spanId], dependsOnClaimIds: [],
     }],
   };
   assert.doesNotThrow(() => assessmentSynthesisSchemaFor(request, sources).parse(synthesisWire));
   const composed = composeAssessmentDraftWire(request, sources, rolesWire, caseWires, synthesisWire);
   assert.equal(composed.claimSourceIndex.get(`${sources[3].caseId}-fact`), 3);
-  assert.equal(composed.claimSourceIndex.get(`${sources[0].caseId}-interp`), sources.length);
+  assert.equal(composed.claimSourceIndex.get("synth-interp"), sources.length);
   const wire = {
     requestConstraints: {
       product_version: [], environment: [], scale: spans.map((span) => span.spanId), identity_access: [], recovery_operations: [],

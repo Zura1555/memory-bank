@@ -439,6 +439,10 @@ function caseClaimIdFor(caseId: string) {
   return z.string().max(64).regex(new RegExp(`^${caseId}-[a-z0-9-]{1,50}$`));
 }
 
+// Synthesis claims must not collide with per-case claimIds, which already own
+// the `<caseId>-` namespace; `synth-` is disjoint from every supplied caseId.
+const synthClaimId = z.string().max(64).regex(/^synth-[a-z0-9-]{1,57}$/);
+
 export function assessmentCaseDraftSchemaFor(request: string, source: AssessmentCaseSource) {
   const requestQuotes = requestQuoteList(request, 8);
   const artifactSourceRefs = artifactSourceRefsFor([source]);
@@ -460,7 +464,7 @@ export function assessmentSynthesisSchemaFor(request: string, sources: Assessmen
   const goalAnswer = assessmentGoal.omit({ requestQuote: true }).extend({
     sourceRefs: z.array(goalSources.length ? z.union(goalSources) : id).min(1).max(goalSources.length ? 16 : 0),
   });
-  const scopedClaims = sources.flatMap((source) => caseScopedClaimsFor(requestQuotes, source, caseClaimIdFor(source.caseId)));
+  const scopedClaims = sources.flatMap((source) => caseScopedClaimsFor(requestQuotes, source, synthClaimId));
   const scopedEvidenceRequests = sources.flatMap((item) => caseEvidenceRequestsFor(requestQuotes, artifactSourceRefs, item));
   return z.strictObject({
     assessmentGoals: z.strictObject(Object.fromEntries(spans.map(({ spanId }) => [spanId, goalAnswer.nullable()]))),

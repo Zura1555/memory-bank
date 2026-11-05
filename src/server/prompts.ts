@@ -256,7 +256,7 @@ export function assessmentSynthesisPrompt(
   requestParse: RequestParseOutput,
   caseDrafts: Record<string, CaseDraftOutput>,
 ): StagePrompt {
-  const prompt = stagePrompt(`Stage: synthesize the supplied case drafts into the global assessment. Return assessmentGoals keyed by EVERY supplied spanId, leads and contrasts keyed by EVERY supplied caseId (null when the case holds no such tier), missingEvidenceRequests, clarifyingClaimIds and this stage's claims as an array. Each case appears as lead, contrast or neither. claimId values start with their cited caseId and a hyphen.
+  const prompt = stagePrompt(`Stage: synthesize the supplied case drafts into the global assessment. Return assessmentGoals keyed by EVERY supplied spanId, leads and contrasts keyed by EVERY supplied caseId (null when the case holds no such tier), missingEvidenceRequests, clarifyingClaimIds and this stage's claims as an array. Each case appears as lead, contrast or neither. claimId values start with the literal synth- prefix.
 
 ${ASSESSMENT_GOAL_RULES}
 
