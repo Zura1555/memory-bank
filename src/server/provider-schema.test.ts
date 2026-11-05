@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import * as z from "zod";
 import Ajv2020 from "ajv/dist/2020.js";
 import { OPERATION_CHECKS } from "../shared/operations.ts";
 import type { Env } from "./env.ts";
 import { assessmentPassageIds, loadCorpus } from "./corpus.ts";
 import { callModel, type ModelStage } from "./model.ts";
 import { assessmentDraftPrompt, assessmentReviewPrompt, briefDraftPrompt, briefReviewPrompt, type StagePrompt } from "./prompts.ts";
-import { assessmentDraftSchema, briefDraftSchema, parseAssessmentDraft, reviewSchema, type AssessmentReview, type BriefDraft } from "./schemas.ts";
+import { assessmentDraftSchema, briefDraftSchema, openRouterSchema, parseAssessmentDraft, reviewSchema, type AssessmentReview, type BriefDraft } from "./schemas.ts";
 import { buildCheckedAssessment, buildCheckedBrief, revalidateAssessment, revalidateBrief, validateAssessmentDraft, validateArtifactReview, validateBriefDraft, validateSupportReview } from "./gates.ts";
 import { validateSelections } from "./selections.ts";
 import { isSourceHistoryQualification } from "./source-history.ts";
 import { requestSpans } from "./request-constraints.ts";
+import { repairPrompt, type RepairPlan } from "./repair.ts";
 
 // Offline contract for the non-fine-tuned OpenAI strict-output subset used by
 // the pinned OpenRouter route. Not a provider emulator or upstream acceptance.
@@ -75,6 +77,35 @@ function checkProviderSubset(root: Record<string, any>) {
   assert.ok(depth(root, new Set()) <= 10, "schema nesting budget");
 }
 
+function originalJsonSchema(schema: z.ZodType): Record<string, unknown> {
+  const generated = z.toJSONSchema(schema, {
+    target: "draft-2020-12", io: "input", reused: "ref",
+    override: ({ jsonSchema }) => {
+      if (jsonSchema.type === "object") jsonSchema.required ??= [];
+      if (jsonSchema.const !== undefined) {
+        jsonSchema.enum = [jsonSchema.const];
+        delete jsonSchema.const;
+      }
+    },
+  }) as Record<string, unknown>;
+  delete generated.$schema;
+  return generated;
+}
+
+function assertSameAcceptance(
+  baseline: Record<string, unknown>,
+  compact: Record<string, unknown>,
+  values: unknown[],
+  context: string,
+) {
+  const baselineValidate = new Ajv2020({ strict: false }).compile(baseline);
+  const compactValidate = new Ajv2020({ strict: false }).compile(compact);
+  for (const [index, value] of values.entries()) {
+    assert.equal(compactValidate(value), baselineValidate(value),
+      `${context}: compact acceptance differs from original for example ${index}; compact errors: ${JSON.stringify(compactValidate.errors)}`);
+  }
+}
+
 async function corpusFixture() {
   return loadCorpus({ ORIGINALS: { get: async (key: string) => {
     const path = key === "corpus/manifest.json" ? key : `corpus/originals/${key.split("/originals/")[1]}`;
@@ -83,10 +114,105 @@ async function corpusFixture() {
   } } } as unknown as Env);
 }
 
+test("assessment-review provider schema binds role dimensions and supports 65 spans within strict limits", () => {
+  const request = Array(65).fill("Check status.").join(" ");
+  const spans = requestSpans(request);
+  const schema = reviewSchema({ claimIds: [], artifacts: [] }, request);
+  const provider = openRouterSchema("assessment_review", schema).json_schema.schema;
+  checkProviderSubset(provider);
+  const validate = new Ajv2020({ strict: false }).compile(provider);
+  const wire = {
+    requestRoles: Object.fromEntries(spans.map((span) => [span.spanId, { role: "uncertain", dimensions: [] }])),
+    missingEvidenceReview: { verdict: "supported", reason: null },
+    claimJudgments: {}, decisions: {},
+  };
+  const invalid = [
+    { ...wire, requestRoles: { ...wire.requestRoles, [spans[0].spanId]: { role: "mixed", dimensions: [] } } },
+    { ...wire, requestRoles: { ...wire.requestRoles, [spans[0].spanId]: { role: "constraint", dimensions: [] } } },
+    { ...wire, requestRoles: { ...wire.requestRoles, [spans[0].spanId]: { role: "assessment_goal", dimensions: ["scale"] } } },
+    { ...wire, requestRoles: { ...wire.requestRoles, [spans[0].spanId]: { role: "uncertain", dimensions: ["scale"] } } },
+    { ...wire, requestRoles: { ...wire.requestRoles, [spans[0].spanId]: { role: "mixed", dimensions: ["scale", "environment", "identity_access", "product_version", "recovery_operations", "scale"] } } },
+    { ...wire, requestConstraints: { product_version: [], environment: [], scale: [], identity_access: [], recovery_operations: [] } },
+  ];
+  assertSameAcceptance(originalJsonSchema(schema), provider, [wire, ...invalid], "65-span assessment review");
+  for (const value of invalid) assert.equal(validate(value), false);
+});
+
+
+test("compact schemas preserve enum unions and correlated object alternatives", () => {
+  const shared = `shared-${"s".repeat(96)}`;
+  const left = `left-${"l".repeat(96)}`;
+  const right = `right-${"r".repeat(96)}`;
+  const enumSchema = z.strictObject({
+    answer: z.union([z.enum([shared, left]), z.enum([shared, right])]),
+  });
+  const compactEnum = openRouterSchema("synthetic_enum_union", enumSchema).json_schema.schema;
+  const enumExamples: [unknown, boolean][] = [
+    [{ answer: shared }, true],
+    [{ answer: left }, true],
+    [{ answer: right }, true],
+    [{ answer: "not-in-either-enum" }, false],
+    [{ answer: null }, false],
+    [{}, false],
+    [{ answer: shared, extra: true }, false],
+  ];
+  const originalEnum = originalJsonSchema(enumSchema);
+  const originalEnumValidate = new Ajv2020({ strict: false }).compile(originalEnum);
+  const compactEnumValidate = new Ajv2020({ strict: false }).compile(compactEnum);
+  for (const [value, expected] of enumExamples) {
+    assert.equal(originalEnumValidate(value), expected, "Synthetic enum example must have its specified language.");
+    assert.equal(compactEnumValidate(value), expected, "Compaction must preserve the exact enum-union language.");
+  }
+  assert.ok(JSON.stringify(compactEnum).length < JSON.stringify(originalEnum).length,
+    "The overlapping enum union should compact without losing or adding values.");
+
+  const correlatedSchema = z.strictObject({
+    choice: z.union([
+      z.strictObject({ operation: z.literal("api_adapter"), check: z.literal("client_api_access") }),
+      z.strictObject({ operation: z.literal("recovery_handover"), check: z.literal("checkpoint_replay") }),
+    ]),
+  });
+  const compactCorrelated = openRouterSchema("synthetic_correlated_union", correlatedSchema).json_schema.schema;
+  const correlatedExamples: [unknown, boolean][] = [
+    [{ choice: { operation: "api_adapter", check: "client_api_access" } }, true],
+    [{ choice: { operation: "recovery_handover", check: "checkpoint_replay" } }, true],
+    [{ choice: { operation: "api_adapter", check: "checkpoint_replay" } }, false],
+    [{ choice: { operation: "recovery_handover", check: "client_api_access" } }, false],
+    [{ choice: { operation: "api_adapter", check: "unknown_check" } }, false],
+    [{ choice: { operation: "api_adapter" } }, false],
+    [{ choice: { operation: "api_adapter", check: "client_api_access", extra: true } }, false],
+  ];
+  assertSameAcceptance(originalJsonSchema(correlatedSchema), compactCorrelated,
+    correlatedExamples.map(([value]) => value), "correlated object alternatives");
+  const correlatedValidate = new Ajv2020({ strict: false }).compile(compactCorrelated);
+  for (const [value, expected] of correlatedExamples) {
+    assert.equal(correlatedValidate(value), expected, "Compaction must not cross-combine correlated fields.");
+  }
+
+  for (const wrap of [
+    (value: z.ZodType) => value,
+    (value: z.ZodType) => z.strictObject({ values: value }),
+  ]) {
+    const arrays = z.strictObject({
+      choice: z.union([wrap(z.array(z.literal("left"))), wrap(z.array(z.literal("right")))]),
+    });
+    const compact = openRouterSchema("homogeneous_alternatives", arrays).json_schema.schema;
+    const boxed = wrap(z.string()) instanceof z.ZodObject;
+    const values = [["left"], ["right"], ["left", "right"]].map((items) => ({
+      choice: boxed ? { values: items } : items,
+    }));
+    assertSameAcceptance(originalJsonSchema(arrays), compact, values, "homogeneous arrays");
+    const validate = new Ajv2020({ strict: false }).compile(compact);
+    assert.equal(validate(values[0]), true);
+    assert.equal(validate(values[1]), true);
+    assert.equal(validate(values[2]), false, "Distinct array alternatives cannot admit mixed items.");
+  }
+});
 test("all four production stages emit strict provider-subset schemas without weakening identities or cardinality", async (t) => {
   const corpus = await corpusFixture();
-  const request = "Verify 450 records within six hours, only after terminal status 😀. Named read-only access for five business days remains unconfirmed.";
+  const request = "Verify 450 records within six hours, only after terminal status 😀. Assess whether named read-only access for five business days is supported, and keep that access window to five business days. Assess whether the documented access procedure supports the requested duration.";
   const spans = requestSpans(request);
+  const goalSpan = spans[2]!;
   const labels = assessmentPassageIds(corpus);
   const constraints = { product_version: [], environment: [], scale: [spans[0].spanId], identity_access: [spans[1].spanId], recovery_operations: [spans[0].spanId] };
   const first = corpus.manifest.cases[0];
@@ -118,6 +244,12 @@ test("all four production stages emit strict provider-subset schemas without wea
     }));
   };
   const wire = {
+    assessmentGoals: Object.fromEntries(spans.map((span) => [span.spanId,
+      span.spanId === spans[1].spanId
+        ? { text: "The cited passage documents a five-business-day access procedure.", sourceRefs: [ownLabel] }
+        : span.spanId === goalSpan.spanId
+          ? { text: "The cited passage includes the documented access procedure.", sourceRefs: [ownLabel] }
+          : null])),
     requestConstraints: constraints, clarifyingClaimIds: [],
     missingEvidenceRequests: [],
     claims: [{ ...fact(ownLabel), claimId: "historical-fact", caseId: first.caseId, outcomeEvidence: false }],
@@ -167,22 +299,31 @@ test("all four production stages emit strict provider-subset schemas without wea
     return value;
   });
   const originalFetch = globalThis.fetch;
-  const exchange = async (stage: ModelStage, prompt: StagePrompt, output: unknown, check?: (schema: Record<string, any>) => void) => {
+  const exchange = async (stage: ModelStage, prompt: StagePrompt, output: unknown, check?: (schema: Record<string, any>, original: z.ZodType) => void) => {
     let schema: Record<string, any> | undefined;
     globalThis.fetch = async (_input, init) => {
       schema = JSON.parse(init!.body as string).response_format.json_schema.schema;
       return Response.json({ id: "gen-offline-contract", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(output) } }] });
     };
     const result = await callModel({ OPENROUTER_API_KEY: "synthetic-no-network" } as Env, stage, prompt);
-    if (check) check(schema!);
+    if (check) {
+      const original = stage === "assessment_review" || stage === "brief_review"
+        ? reviewSchema(prompt.reviewTargets!, prompt.currentRequest ?? "")
+        : prompt.responseSchema;
+      assert.ok(original, `${stage} must expose its original Zod response schema.`);
+      check(schema!, original);
+    }
     return result;
   };
-  const inspect = (valid: unknown, invalid: unknown[], otherValid: unknown[] = []) => (schema: Record<string, any>) => {
-    checkProviderSubset(schema);
-    const validate = new Ajv2020({ strict: false }).compile(schema);
-    for (const value of [valid, ...otherValid]) assert.equal(validate(value), true, JSON.stringify(validate.errors));
-    for (const [index, value] of invalid.entries()) assert.equal(validate(value), false, `Provider grammar must reject invalid draft ${index}.`);
-  };
+  const inspect = (valid: unknown, invalid: unknown[], otherValid: unknown[] = []) =>
+    (schema: Record<string, any>, original: z.ZodType) => {
+      checkProviderSubset(schema);
+      const values = [valid, ...otherValid, ...invalid];
+      assertSameAcceptance(originalJsonSchema(original), schema, values, "stage provider schema");
+      const validate = new Ajv2020({ strict: false }).compile(schema);
+      for (const value of [valid, ...otherValid]) assert.equal(validate(value), true, JSON.stringify(validate.errors));
+      for (const [index, value] of invalid.entries()) assert.equal(validate(value), false, `Provider grammar must reject invalid draft ${index}.`);
+    };
   try {
     const prompt = assessmentDraftPrompt(request, corpus);
     const gapDraft = { ...wire, missingEvidenceRequests: [{
@@ -250,7 +391,12 @@ test("all four production stages emit strict provider-subset schemas without wea
     });
     const acceptedDrafts = [boundedEvidence, boundedAdaptations, boundedChecks, nullDisposition, ...unchangedDrafts];
     const invalidDrafts = [
-      { ...gapDraft, missingEvidenceRequests: gapDraft.missingEvidenceRequests.map((item) => ({ ...item, sourceRefs: [foreignLabel] })) },
+      (() => { const value = structuredClone(wire); delete value.assessmentGoals[goalSpan.spanId]; return value; })(),
+      (() => { const value = structuredClone(wire); Object.assign(value.assessmentGoals, { "unknown-span": null }); return value; })(),
+      (() => { const value = structuredClone(wire); value.assessmentGoals[goalSpan.spanId]!.sourceRefs = []; return value; })(),
+      (() => { const value = structuredClone(wire); value.assessmentGoals[goalSpan.spanId]!.sourceRefs = ["unknown-passage"]; return value; })(),
+      (() => { const value = structuredClone(wire); value.assessmentGoals[goalSpan.spanId]!.sourceRefs = Array(17).fill(ownLabel); return value; })(),
+      (() => { const value = structuredClone(wire); value.assessmentGoals[goalSpan.spanId]!.text = "x".repeat(1_201); return value; })(),
       { ...gapDraft, missingEvidenceRequests: gapDraft.missingEvidenceRequests.map((item) => ({ ...item, requestQuotes: [] })) },
       ...unchangedDrafts.map((draft) => {
         const value = structuredClone(draft);
@@ -353,22 +499,32 @@ test("all four production stages emit strict provider-subset schemas without wea
       const nineAdaptations = withAdaptationCount(9);
       await exchange("assessment_draft", prompt, eightAdaptations, inspect(eightAdaptations, []));
       await assert.rejects(exchange("assessment_draft", prompt, nineAdaptations), { code: "MODEL_OUTPUT_SCHEMA_INVALID" });
-      const extendedRequest = `${request} ${Array.from({ length: 7 }, (_, index) => `Extra requirement ${index}.`).join(" ")}`;
+      const extendedRequest = `${request} ${Array.from({ length: 6 }, (_, index) => `Extra requirement ${index}.`).join(" ")}`;
       const extendedSpans = requestSpans(extendedRequest);
       assert.equal(extendedSpans.length, 9);
+      const extendedGoalSpan = extendedSpans.find((span) => span.text === goalSpan.text)!;
+      const extendedMixedSpan = extendedSpans.find((span) => span.text === spans[1].text)!;
       const requirementPairs = extendedSpans.map((_span, index) => index === 0
         ? ["450 records", "within six hours", "terminal status"]
         : index === 1
           ? ["five business days", "read-only access"]
-          : [`Extra requirement ${index - 2}`, `requirement ${index - 2}`]);
+          : index === 2 ? []
+            : [`Extra requirement ${index - 3}`, `requirement ${index - 3}`]);
       const withTotalRequirements = (count: number) => {
         const value = structuredClone(wire);
+        value.assessmentGoals = Object.fromEntries(extendedSpans.map((span) => [span.spanId,
+          span.spanId === extendedMixedSpan.spanId
+            ? { text: "The cited passage documents a five-business-day access procedure.", sourceRefs: [ownLabel] }
+            : span.spanId === extendedGoalSpan.spanId
+              ? { text: "The cited passage includes the documented access procedure.", sourceRefs: [ownLabel] }
+              : null]));
         const work = value.cases[first.caseId].artifactWork[firstArtifact.artifactId];
         let remaining = count;
         work.obligations = [];
-        for (const [index, span] of extendedSpans.slice(0, 8).entries()) {
+        for (const [index, span] of extendedSpans.entries()) {
           if (remaining === 0) break;
           const texts = requirementPairs[index]!.slice(0, Math.min(remaining, requirementPairs[index]!.length));
+          if (!texts.length) continue;
           const requirements = texts.map((text) => requirement(span.spanId, text));
           work.obligations.push(group(ownLabel, index === 0 ? "Process 450 records within six hours, only after terminal status." : null, requirements));
           remaining -= texts.length;
@@ -385,8 +541,34 @@ test("all four production stages emit strict provider-subset schemas without wea
       const boundedDraft = parseAssessmentDraft(prompt.responseSchema!.parse(boundedEvidence), corpus);
       assert.equal(validateAssessmentDraft(boundedDraft, request, corpus).size, 0, "Repeated evidence labels must not create duplicate server-owned claim identities.");
     });
+    await t.test("scoped assessment repair stays within the strict provider subset", async () => {
+      const path = ["cases", first.caseId, "artifactWork", firstArtifact.artifactId];
+      const repairPlan: RepairPlan = {
+        editablePaths: [path],
+        defects: [{ code: "unsupported_check", path, message: "The independently reviewed check was rejected." }],
+      };
+      const repair = repairPrompt(prompt, wire, repairPlan);
+      const validPatch = { slot_1: wire.cases[first.caseId].artifactWork[firstArtifact.artifactId] };
+      const reply = await exchange("assessment_draft", repair, validPatch, inspect(validPatch, [
+        {}, { ...validPatch, slot_2: "foreign" }, wire,
+      ]));
+      assert.deepEqual(reply.output, prompt.responseSchema!.parse(wire));
+      assert.deepEqual(reply.rawOutput, validPatch, "The captured provider payload remains the raw scoped patch.");
+    });
     // Continue inspecting the other stages even when the subset regression is red.
     const draft = parseAssessmentDraft(normalized ?? prompt.responseSchema!.parse(wire), corpus);
+    assert.deepEqual(draft.assessmentGoals?.map(({ requestQuote, claimId }) => ({ requestQuote, claimId })), [
+      { requestQuote: spans[1].text, claimId: "assessment-goal-0" },
+      { requestQuote: goalSpan.text, claimId: "assessment-goal-1" },
+    ]);
+    for (const [index, quote] of [spans[1].text, goalSpan.text].entries()) {
+      const goalClaim = draft.claims.find((claim) => claim.claimId === `assessment-goal-${index}`)!;
+      assert.equal(goalClaim.kind, "interpretation");
+      assert.deepEqual(goalClaim.requestQuotes, [quote]);
+      assert.deepEqual(goalClaim.sourceRefs.map((ref) => ref.passageId), [firstArtifact.versions[0].passages[0].passageId]);
+      assert.ok(goalClaim.dependsOnClaimIds.every((claimId) => draft.claims.find((claim) =>
+        claim.claimId === claimId)?.kind === "source_fact"));
+    }
     const apiWork = draft.cases[0].artifactWork[0];
     const handoverWork = draft.cases[0].artifactWork[1];
     const apiDecision = apiWork.decision;
@@ -427,8 +609,12 @@ test("all four production stages emit strict provider-subset schemas without wea
     const reviewPrompt = assessmentReviewPrompt(request, corpus, draft);
     assert.ok(reviewPrompt.reviewTargets!.claimIds.includes(operationClaimId));
     assert.ok(reviewPrompt.reviewTargets!.artifacts![0].claimIds.history.includes(operationClaimId));
+    const requestRoles = Object.fromEntries(spans.map((span, index) => [span.spanId, index === 2
+      ? { role: "assessment_goal", dimensions: [] }
+      : index === 1 ? { role: "mixed", dimensions: ["identity_access"] }
+        : { role: "constraint", dimensions: ["scale", "recovery_operations"] }]));
     const reviewWire: Record<string, any> = {
-      requestConstraints: constraints,
+      requestRoles,
       missingEvidenceReview: { verdict: "supported", reason: null },
       decisions: Object.fromEntries(reviewPrompt.reviewTargets!.artifacts!.map((item) => [`${item.caseId}/${item.artifactId}`, { disposition: item.disposition, role: "starting_point", verdict: "supported", reasons: [] }])),
       claimJudgments: Object.fromEntries(reviewPrompt.reviewTargets!.claimIds.map((claimId) => [claimId, { verdict: "supported", reason: null }])),
@@ -469,12 +655,29 @@ test("all four production stages emit strict provider-subset schemas without wea
       const contradictoryAnswerReview = { ...reviewWire, missingEvidenceReview: { verdict: "supported", reason: {
         explanation: "A supported complete answer cannot own a negative reason.", sourceRefs: [ownLabel], requestQuotes: [],
       } } };
-      const invalid = [missing, short, long, missingReason, unknownQuote, wrongCategory, supportedWithReason, foreign, missingAnswerReview, contradictoryAnswerReview];
+      const missingRole = structuredClone(reviewWire); delete missingRole.requestRoles[spans[0].spanId];
+      const unknownRoleKey = structuredClone(reviewWire); Object.assign(unknownRoleKey.requestRoles, { "unknown-span": { role: "constraint", dimensions: ["scale"] } });
+      const unknownRole = structuredClone(reviewWire); unknownRole.requestRoles[spans[0].spanId].role = "not-a-role";
+      const mixedWithoutDimensions = structuredClone(reviewWire); mixedWithoutDimensions.requestRoles[spans[1].spanId].dimensions = [];
+      const constraintWithoutDimensions = structuredClone(reviewWire); constraintWithoutDimensions.requestRoles[spans[0].spanId].dimensions = [];
+      const goalWithDimensions = structuredClone(reviewWire); goalWithDimensions.requestRoles[spans[2].spanId].dimensions = ["scale"];
+      const legacyInventory = { ...reviewWire, requestConstraints: constraints };
+      const invalid = [missing, short, long, missingReason, unknownQuote, wrongCategory, supportedWithReason, foreign, missingAnswerReview, contradictoryAnswerReview, missingRole, unknownRoleKey, unknownRole, mixedWithoutDimensions, constraintWithoutDimensions, goalWithDimensions, legacyInventory];
+      const duplicateDimension = structuredClone(reviewWire);
+      duplicateDimension.requestRoles[spans[0].spanId].dimensions = ["scale", "scale"];
       review = (await exchange("assessment_review", reviewPrompt, reviewWire, inspect(reviewWire, invalid, [operationRejectedWire, checkRejectedWire]))).output as AssessmentReview;
       for (const value of invalid) await assert.rejects(exchange("assessment_review", reviewPrompt, value), { code: "MODEL_OUTPUT_SCHEMA_INVALID" });
+      await assert.rejects(exchange("assessment_review", reviewPrompt, duplicateDimension), { code: "MODEL_OUTPUT_SCHEMA_INVALID" });
     });
     review ??= (await exchange("assessment_review", reviewPrompt, reviewWire)).output as AssessmentReview;
-    const checked = buildCheckedAssessment(draft, validateSupportReview(draft.claims.filter((claim) => reviewPrompt.reviewTargets!.claimIds.includes(claim.claimId)), review), validateAssessmentDraft(draft, request, corpus), corpus, validateArtifactReview(draft, review), { request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview });
+    assert.deepEqual(review.requestRoles, spans.map((span, index) => ({
+      requestQuote: span.text, role: index === 2 ? "assessment_goal" : index === 1 ? "mixed" : "constraint",
+    })));
+    assert.deepEqual(review.requestConstraints, {
+      product_version: [], environment: [], scale: [spans[0].text],
+      identity_access: [spans[1].text], recovery_operations: [spans[0].text],
+    });
+    const checked = buildCheckedAssessment(draft, validateSupportReview(draft.claims.filter((claim) => reviewPrompt.reviewTargets!.claimIds.includes(claim.claimId)), review), validateAssessmentDraft(draft, request, corpus), corpus, validateArtifactReview(draft, review), { request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview, requestRoles: review.requestRoles });
     const reread = revalidateAssessment(checked, request, corpus);
     const qualifiedWork = draft.cases.find((item) => item.caseId === elmLimitRecord.caseId)!.artifactWork
       .find((work) => work.artifactId === "batch-adapter-notes")!;
@@ -501,7 +704,7 @@ test("all four production stages emit strict provider-subset schemas without wea
     const canonicalApiReview = reread.artifactReviews.find((item) => item.artifactId === firstArtifact.artifactId)!;
     assert.ok(canonicalApiReview.decision.checks.every((check) => check.sourceRefs.every((ref) => ref.caseId === first.caseId && ref.artifactId === firstArtifact.artifactId)));
     const independentOperationReview = reviewSchema(reviewPrompt.reviewTargets!, request).parse(operationRejectedWire) as AssessmentReview;
-    const rejectedOperation = buildCheckedAssessment(draft, validateSupportReview(draft.claims.filter((claim) => reviewPrompt.reviewTargets!.claimIds.includes(claim.claimId)), independentOperationReview), validateAssessmentDraft(draft, request, corpus), corpus, validateArtifactReview(draft, independentOperationReview), { request, constraints: independentOperationReview.requestConstraints, missingEvidenceReview: independentOperationReview.missingEvidenceReview });
+    const rejectedOperation = buildCheckedAssessment(draft, validateSupportReview(draft.claims.filter((claim) => reviewPrompt.reviewTargets!.claimIds.includes(claim.claimId)), independentOperationReview), validateAssessmentDraft(draft, request, corpus), corpus, validateArtifactReview(draft, independentOperationReview), { request, constraints: independentOperationReview.requestConstraints, missingEvidenceReview: independentOperationReview.missingEvidenceReview, requestRoles: independentOperationReview.requestRoles });
     assert.equal(rejectedOperation.cases[0].artifactWork.find((work) => work.artifactId === firstArtifact.artifactId)?.disposition, null);
     const selected = first.artifacts.slice(0, 2).map((artifact) => ({ caseId: first.caseId, artifactId: artifact.artifactId, versionId: artifact.versions[0].versionId, passageIds: [artifact.versions[0].passages[0].passageId] }));
     assert.deepEqual(validateSelections(selected, reread, corpus), selected,
@@ -513,7 +716,12 @@ test("all four production stages emit strict provider-subset schemas without wea
         disposition: "adapt",
         recommendation: { text: "Validate client compatibility before adapting this recorded procedure.", sourceRefs: [label] },
         requestRecommendations: Object.fromEntries(spans.map((span) => [
-          span.spanId, { text: "Confirm the request before using this procedure.", sourceRefs: [label] },
+          span.spanId, span.spanId === goalSpan.spanId ? null : {
+            text: span.spanId === spans[1].spanId
+              ? "Maintain named read-only access for five business days while checking source support."
+              : "Confirm the request before using this procedure.",
+            sourceRefs: [label],
+          },
         ])),
         claims: [{ text: "The selected source records an adapter workflow.", sourceRefs: [label] }],
       }];
@@ -522,9 +730,9 @@ test("all four production stages emit strict provider-subset schemas without wea
     let brief: BriefDraft | undefined;
     await t.test("brief_draft", async () => {
       const empty = structuredClone(briefWire);
-      empty.items[keys[0]].requestRecommendations[spans[0].spanId].sourceRefs = [];
+      empty.items[keys[0]].requestRecommendations[spans[0].spanId]!.sourceRefs = [];
       const foreign = structuredClone(briefWire);
-      foreign.items[keys[0]].requestRecommendations[spans[0].spanId].sourceRefs = [foreignLabel];
+      foreign.items[keys[0]].requestRecommendations[spans[0].spanId]!.sourceRefs = [foreignLabel];
       const missing = structuredClone(briefWire); delete missing.items[keys[0]];
       const bounds = [0, 17].map((count) => {
         const value = structuredClone(briefWire);
@@ -535,7 +743,7 @@ test("all four production stages emit strict provider-subset schemas without wea
       bounded.items[keys[0]].recommendation.sourceRefs = Array(16).fill(ownLabel);
       const unknownRequestKey = structuredClone(briefWire);
       Object.assign(unknownRequestKey.items[keys[0]].requestRecommendations, { "unknown-span": null });
-      const missingRequiredRecommendations = spans.slice(0, 2).map((span) => {
+      const missingRequiredRecommendations = spans.map((span) => {
         const value = structuredClone(briefWire);
         delete value.items[keys[0]].requestRecommendations[span.spanId];
         return value;
@@ -545,12 +753,14 @@ test("all four production stages emit strict provider-subset schemas without wea
         Object.assign(value.items[keys[0]].requestRecommendations, { [span.spanId]: null });
         return value;
       });
+      const goalAnswer = structuredClone(briefWire);
+      goalAnswer.items[keys[0]].requestRecommendations[goalSpan.spanId] = { text: "Treat the assessment goal as implementation work.", sourceRefs: [ownLabel] };
       const forbiddenDependencies = [
         (() => { const value = structuredClone(briefWire); Object.assign(value.items[keys[0]].recommendation, { dependsOnClaimIds: [] }); return value; })(),
         (() => { const value = structuredClone(briefWire); Object.assign(value.items[keys[0]].claims[0], { dependsOnClaimIds: [] }); return value; })(),
         (() => {
           const value = structuredClone(briefWire);
-          Object.assign(value.items[keys[0]].requestRecommendations[spans[0].spanId], { dependsOnClaimIds: [] });
+          Object.assign(value.items[keys[0]].requestRecommendations[spans[0].spanId]!, { dependsOnClaimIds: [] });
           return value;
         })(),
       ];
@@ -559,7 +769,7 @@ test("all four production stages emit strict provider-subset schemas without wea
         (() => { const value = structuredClone(briefWire); Object.assign(value.items[keys[0]].claims[0], { requestQuotes: [spans[0].spanId] }); return value; })(),
         (() => {
           const value = structuredClone(briefWire);
-          Object.assign(value.items[keys[0]].requestRecommendations[spans[0].spanId], { requestQuotes: [spans[0].spanId] });
+          Object.assign(value.items[keys[0]].requestRecommendations[spans[0].spanId]!, { requestQuotes: [spans[0].spanId] });
           return value;
         })(),
       ];
@@ -571,27 +781,71 @@ test("all four production stages emit strict provider-subset schemas without wea
       const foreignItem = structuredClone(briefWire);
       Object.assign(foreignItem.items, { "foreign/artifact/version": foreignItem.items[keys[0]] });
       const invalid = [
-        empty, foreign, missing, ...bounds, unknownRequestKey, ...missingRequiredRecommendations,
+        empty, foreign, missing, ...bounds, unknownRequestKey, goalAnswer, ...missingRequiredRecommendations,
         ...nullRequiredRecommendations, ...forbiddenDependencies, ...oldRequestQuotes,
         wrongKind, legacyGlobal, legacyMembership, foreignItem,
       ];
       brief = briefDraftSchema.parse((await exchange("brief_draft", briefPrompt, briefWire, inspect(briefWire, invalid, [bounded]))).output);
-      for (const value of invalid) await assert.rejects(exchange("brief_draft", briefPrompt, value), { code: "MODEL_OUTPUT_SCHEMA_INVALID" });
+      const path = ["items", keys[0]!, "recommendation"];
+      const repairPlan: RepairPlan = {
+        editablePaths: [path],
+        defects: [{ code: "unsupported_base_recommendation", path, message: "The base recommendation was rejected." }],
+      };
+      const repair = repairPrompt(briefPrompt, briefWire, repairPlan);
+      const replacement = {
+        ...briefWire.items[keys[0]],
+        recommendation: {
+          ...briefWire.items[keys[0]].recommendation,
+          text: "Use the documented workflow only after verifying client compatibility.",
+        },
+      };
+      const patch = { slot_1: replacement.recommendation };
+      const expanded = {
+        ...briefWire,
+        items: { ...briefWire.items, [keys[0]!]: replacement },
+      };
+      const invalidPatches = [
+        {}, { ...patch, slot_2: "foreign" },
+        { slot_1: { ...patch.slot_1, sourceRefs: [] } },
+        { slot_1: { ...patch.slot_1, dependsOnClaimIds: [] } },
+      ];
+      const reply = await exchange("brief_draft", repair, patch, inspect(patch, invalidPatches));
+      assert.deepEqual(reply.output, briefPrompt.responseSchema!.parse(expanded));
+      assert.deepEqual(reply.rawOutput, patch);
     });
     assert.ok(brief);
     assert.equal(brief.adapt.length, 2);
+    const mixedRequirement = brief.claims.find((claim) => claim.requestQuotes.includes(spans[1].text));
+    assert.ok(mixedRequirement?.text.includes("keep that access window to five business days"),
+      "The operative clause in a mixed span remains intact in the checked brief.");
+    assert.equal(brief.claims.some((claim) => claim.requestQuotes.includes(goalSpan.text)), false,
+      "A pure assessment goal does not become implementation material.");
     assert.equal(validateBriefDraft(brief, request, selected, corpus).size, 0);
     const briefReview = briefReviewPrompt(request, selected, corpus, checked, brief);
-    const briefReviewWire = { constraintQuotes: Object.fromEntries(keys.map((key) => [key, spans.map((span) => span.spanId)])), claimVerdicts: Object.fromEntries(brief.claims.map((item) => [item.claimId, "supported"])) };
+    const briefReviewWire = {
+      constraintQuotes: Object.fromEntries(keys.map((key) => [key, spans.slice(0, 2).map((span) => span.spanId)])),
+      requestRoles: Object.fromEntries(Object.entries(requestRoles).map(([spanId, { role }]) => [spanId, role])),
+      claimVerdicts: Object.fromEntries(brief.claims.map((item) => [item.claimId, "supported"])),
+    };
     await t.test("brief_review", async () => {
       const missing = structuredClone(briefReviewWire); delete missing.claimVerdicts[brief!.claims[0].claimId];
       const quote = structuredClone(briefReviewWire); quote.constraintQuotes[keys[0]] = ["unknown-span"];
       const overflow = structuredClone(briefReviewWire); overflow.constraintQuotes[keys[0]] = Array(65).fill(spans[0].spanId);
-      const invalid = [missing, quote, overflow, { ...briefReviewWire, claimVerdicts: { ...briefReviewWire.claimVerdicts, "assessment-only": "supported" } }, { ...briefReviewWire, constraintQuotes: { ...briefReviewWire.constraintQuotes, foreign: [] } }];
+      const missingRole = structuredClone(briefReviewWire); delete missingRole.requestRoles[spans[0].spanId];
+      const unknownRoleKey = structuredClone(briefReviewWire); Object.assign(unknownRoleKey.requestRoles, { "unknown-span": "constraint" });
+      const unknownRole = structuredClone(briefReviewWire); unknownRole.requestRoles[spans[0].spanId] = "not-a-role";
+      const invalid = [
+        missing, quote, overflow, missingRole, unknownRoleKey, unknownRole,
+        { ...briefReviewWire, claimVerdicts: { ...briefReviewWire.claimVerdicts, "assessment-only": "supported" } },
+        { ...briefReviewWire, constraintQuotes: { ...briefReviewWire.constraintQuotes, foreign: [] } },
+      ];
       const result = (await exchange("brief_review", briefReview, briefReviewWire, inspect(briefReviewWire, invalid))).output;
       for (const value of invalid) await assert.rejects(exchange("brief_review", briefReview, value), { code: "MODEL_OUTPUT_SCHEMA_INVALID" });
-      const reviewed = result as { claimReviews: { claimId: string; verdict: "supported" }[]; constraintReviews: { caseId: string; artifactId: string; versionId: string; requestQuotes: string[] }[] };
-      const pack = buildCheckedBrief(brief!, validateSupportReview(brief!.claims, reviewed), new Set(), { request, constraintReviews: reviewed.constraintReviews, assessment: checked });
+      const reviewed = result as { claimReviews: { claimId: string; verdict: "supported" }[]; constraintReviews: { caseId: string; artifactId: string; versionId: string; requestQuotes: string[] }[]; requestRoles: { requestQuote: string; role: "constraint" | "assessment_goal" | "mixed" | "uncertain" }[] };
+      assert.deepEqual(reviewed.requestRoles, spans.map((span, index) => ({
+        requestQuote: span.text, role: index === 2 ? "assessment_goal" : index === 1 ? "mixed" : "constraint",
+      })));
+      const pack = buildCheckedBrief(brief!, validateSupportReview(brief!.claims, reviewed), new Set(), { request, constraintReviews: reviewed.constraintReviews, assessment: checked, requestRoles: reviewed.requestRoles });
       assert.equal(pack.adapt.length, 2);
       assert.deepEqual(revalidateBrief(pack, request, corpus, checked), pack);
     });

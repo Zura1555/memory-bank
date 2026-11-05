@@ -1,4 +1,4 @@
-import type { OperationCheckKind, OperationKind } from "./operations.ts";
+import type { OperationCheckKind, OperationCheckRequirement, OperationKind } from "./operations.ts";
 export type JobKind = "assessment" | "brief";
 export type PhaseState = "not_started" | "queued" | "running" | "ready" | "failed" | "reconciliation_required";
 export type JobStage = "queued" | "assembling" | "drafting" | "reference_check" | "support_review" | "ready" | "failed" | "reconciliation_required";
@@ -68,11 +68,10 @@ export interface OperationCheck {
   text: string;
   sourceRefs: SourceRef[];
   requestQuotes: string[];
+  requirements: OperationCheckRequirement[];
 }
-export interface OperationObligation {
+export interface OperationObligation extends OperationCheckRequirement {
   claimId: string;
-  requestQuote: string;
-  requirement: string;
   requiresAdaptation: boolean;
   checkKind: OperationCheckKind | null;
   adaptationClaimIds: string[];
@@ -155,7 +154,7 @@ export interface ComparisonRow {
   artifactId: string;
   implicationEffect: "checked_decision" | "context_only" | "missing_evidence";
   dimension: "product_version" | "environment" | "scale" | "identity_access" | "recovery_operations";
-  requirementClaimId: string | null;
+  requirementQuote: string | null;
   evidenceClaimId: string;
   relation: "match" | "mismatch" | "unknown";
   assessmentClaimId: string;
@@ -163,6 +162,22 @@ export interface ComparisonRow {
 }
 
 export type RequestConstraints = Record<ComparisonRow["dimension"], string[]>;
+
+export interface RequestConstraintDisagreement {
+  dimension: ComparisonRow["dimension"];
+  draftQuotes: string[];
+  reviewQuotes: string[];
+}
+
+export interface RequestRole {
+  requestQuote: string;
+  role: "constraint" | "assessment_goal" | "mixed" | "uncertain";
+}
+
+export interface AssessmentGoal {
+  requestQuote: string;
+  claimId: string;
+}
 
 export interface NextAction {
   caseId: string;
@@ -177,6 +192,9 @@ export interface AssessmentResult {
   missingEvidenceReview: MissingEvidenceReview;
   comparisons: ComparisonRow[];
   requestConstraints: RequestConstraints;
+  assessmentGoals?: AssessmentGoal[];
+  requestRoles?: RequestRole[];
+  requestConstraintDisagreements?: RequestConstraintDisagreement[];
   artifactReviews: ArtifactReview[];
   nextActions: NextAction[];
   cases: CaseAssessment[];
@@ -206,6 +224,7 @@ export interface BriefResult {
   verify: BriefItem[];
   claims: Claim[];
   constraintReviews: BriefConstraintReview[];
+  requestRoles?: RequestRole[];
   withheldClaimCount: number;
 }
 

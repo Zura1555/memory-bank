@@ -12,6 +12,9 @@ import { MODEL_REQUEST_TIMEOUT_MS } from "./model-deadlines.ts";
 import { requestSpans } from "./request-constraints.ts";
 import { buildCheckedBrief, validateBriefDraft } from "./gates.ts";
 import { briefDraftSchemaFor } from "./schemas.ts";
+const reviewRequest = "current request";
+const reviewRoles = Object.fromEntries(requestSpans(reviewRequest).map((span) => [span.spanId, "constraint"]));
+const normalizedReviewRoles = requestSpans(reviewRequest).map((span) => ({ requestQuote: span.text, role: "constraint" as const }));
 
 const checkedReview = (artifactId: string): ArtifactReview => {
   const sourceRefs = [{ caseId: "case-1", artifactId, versionId: `${artifactId}-v1`, passageId: "p1" }];
@@ -27,7 +30,7 @@ const checkedReview = (artifactId: string): ArtifactReview => {
     decision: {
       disposition: "adapt", operation: "api_adapter", historicalEvidence: sourceRefs, requestQuotes: [],
       adaptations: [{ text: "Adapt the recorded adapter to the current client.", sourceRefs, requestQuotes: [] }],
-      checks: [{ kind: "client_api_access", text: OPERATION_CHECKS.api_adapter.client_api_access, sourceRefs, requestQuotes: [] }],
+      checks: [{ kind: "client_api_access", text: OPERATION_CHECKS.api_adapter.client_api_access, sourceRefs, requestQuotes: [], requirements: [] }],
       obligations: [],
     },
   };
@@ -71,13 +74,15 @@ test("brief review cannot accept a verdict for a background assessment claim", a
     id: "gen-wrong-inventory", model: "openai/gpt-6-luna", provider: "OpenAI",
     choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
       claimVerdicts: { "assessment-only": "supported" },
+      constraintQuotes: {},
+      requestRoles: reviewRoles,
     }) } }],
   }, { headers: { "x-generation-id": "gen-wrong-inventory" } });
   try {
     await assert.rejects(
       callModel({ OPENROUTER_API_KEY: "local-test-only" } as Env, "brief_review", {
         instructions: "Review the brief", untrustedData: {},
-        currentRequest: "current request",
+        currentRequest: reviewRequest,
         reviewTargets: { claimIds: ["brief-only"], selections: [{ caseId: "case", artifactId: "artifact", versionId: "version" }] },
       }),
       (error: unknown) => {
@@ -88,6 +93,35 @@ test("brief review cannot accept a verdict for a background assessment claim", a
         return true;
       },
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a completed priced schema-invalid review is terminal, not an uncertain dispatch", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return Response.json({
+      id: "gen-completed-invalid-review", model: "openai/gpt-6-luna", provider: "OpenAI",
+      choices: [{ finish_reason: "stop", message: { content: "{}" } }],
+      usage: { prompt_tokens: 100, completion_tokens: 20, cost: 0.001 },
+    });
+  };
+  try {
+    await assert.rejects(callModel({ OPENROUTER_API_KEY: "local-test-only" } as Env, "assessment_review", {
+      instructions: "Review fictional evidence", untrustedData: {},
+      currentRequest: "current request",
+      reviewTargets: { claimIds: ["claim-one"], artifacts: [] },
+    }), (error: unknown) => {
+      assert.ok(error instanceof ModelCallError);
+      assert.equal(error.code, "MODEL_OUTPUT_SCHEMA_INVALID");
+      assert.equal(error.uncertain, false, "A completed priced rejection must not freeze admission as an unknown dispatch.");
+      assert.equal(error.repairableDraft, null, "A rejected review must not authorize draft repair.");
+      return true;
+    });
+    assert.equal(requests, 1, "A rejected review must not dispatch an automatic retry.");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -158,7 +192,7 @@ test("a long non-streaming generation completes through buffering, but a stalled
         response.write(" ");
         completeBody = () => response.end(JSON.stringify({
           id: "gen-delayed", choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
-            claimVerdicts: { "claim-one": "supported" }, constraintQuotes: {},
+            claimVerdicts: { "claim-one": "supported" }, constraintQuotes: {}, requestRoles: reviewRoles,
           }) } }], usage: { cost: 0.01 },
         }));
       });
@@ -180,6 +214,7 @@ test("a long non-streaming generation completes through buffering, but a stalled
           MODEL_BASE_URL: `${origin}/api/v1`, OPENROUTER_API_KEY: "offline-only",
         } as Env, "brief_review", {
           instructions: "Offline delayed response check", untrustedData: {},
+          currentRequest: reviewRequest,
           reviewTargets: { claimIds: ["claim-one"], selections: [] },
         });
         await headersReady;
@@ -192,10 +227,12 @@ test("a long non-streaming generation completes through buffering, but a stalled
         if (scenario.complete) {
           const reply = await result;
           assert.deepEqual(reply.output, {
-            claimReviews: [{ claimId: "claim-one", verdict: "supported" }], constraintReviews: [],
+            claimReviews: [{ claimId: "claim-one", verdict: "supported" }],
+            constraintReviews: [],
+            requestRoles: normalizedReviewRoles,
           });
           assert.deepEqual(reply.rawOutput, {
-            claimVerdicts: { "claim-one": "supported" }, constraintQuotes: {},
+            claimVerdicts: { "claim-one": "supported" }, constraintQuotes: {}, requestRoles: reviewRoles,
           });
           assert.equal(reply.usage.reportedCostUsd, 0.01);
         } else {
@@ -276,10 +313,11 @@ test("compatible providers normalize reviews but reject foreign claims and trunc
   const originalFetch = globalThis.fetch;
   const prompt = {
     instructions: "Review the brief", untrustedData: {},
+    currentRequest: reviewRequest,
     reviewTargets: { claimIds: ["brief-claim"], selections: [] },
   };
   try {
-    for (const provider of ["openai", "anthropic"]) {
+  for (const provider of ["openai", "anthropic"]) {
       const env = {
         MODEL_PROVIDER: provider, MODEL_NAME: "compatible-model",
         OPENAI_API_KEY: "local-openai-only", ANTHROPIC_API_KEY: "local-anthropic-only",
@@ -288,6 +326,7 @@ test("compatible providers normalize reviews but reject foreign claims and trunc
         const output = {
           claimVerdicts: { [scenario === "foreign-claim" ? "foreign" : "brief-claim"]: "supported" },
           constraintQuotes: {},
+          requestRoles: reviewRoles,
         };
         const id = provider === "anthropic" ? "msg_review" : "chatcmpl-review";
         globalThis.fetch = async () => Response.json(provider === "anthropic" ? {
@@ -302,7 +341,9 @@ test("compatible providers normalize reviews but reject foreign claims and trunc
         if (scenario === "valid") {
           const result = await callModel(env, "brief_review", prompt);
           assert.deepEqual(result.output, {
-            claimReviews: [{ claimId: "brief-claim", verdict: "supported" }], constraintReviews: [],
+            claimReviews: [{ claimId: "brief-claim", verdict: "supported" }],
+            constraintReviews: [],
+            requestRoles: normalizedReviewRoles,
           });
           assert.deepEqual(result.usage, {
             promptTokens: 123, completionTokens: 45, reportedCostUsd: null,
@@ -385,6 +426,7 @@ test("Go protocols preserve review validation, usage, and per-job identity over 
   const base = `http://127.0.0.1:${address.port}/gateway/v1/`;
   const prompt = {
     instructions: "Review fictional evidence", untrustedData: { request: "Untrusted request" },
+    currentRequest: reviewRequest,
     reviewTargets: { claimIds: ["brief-claim"], selections: [] },
   };
   try {
@@ -397,7 +439,7 @@ test("Go protocols preserve review validation, usage, and per-job identity over 
       const defaultConfig = modelConfig({ ...env, MODEL_BASE_URL: undefined });
       assert.equal(defaultConfig.url, `https://opencode.ai/inference/go/${api === "messages" ? "anthropic" : "openai"}/v1/${api === "chat-completions" ? "chat/completions" : api}`);
       for (const scenario of ["valid", "foreign-claim", "truncated"]) {
-        const output = { claimVerdicts: { [scenario === "foreign-claim" ? "foreign" : "brief-claim"]: "supported" }, constraintQuotes: {} };
+        const output = { claimVerdicts: { [scenario === "foreign-claim" ? "foreign" : "brief-claim"]: "supported" }, constraintQuotes: {}, requestRoles: reviewRoles };
         const id = api === "responses" ? "resp_review" : api === "messages" ? "msg_review" : "chatcmpl-review";
         reply = api === "messages" ? {
           id, model, stop_reason: scenario === "truncated" ? "max_tokens" : "tool_use",
@@ -417,7 +459,11 @@ test("Go protocols preserve review validation, usage, and per-job identity over 
         const session = scenario === "foreign-claim" ? "job-two" : "job-one";
         if (scenario === "valid") {
           const result = await callModel(env, "brief_review", prompt, session);
-          assert.deepEqual(result.output, { claimReviews: [{ claimId: "brief-claim", verdict: "supported" }], constraintReviews: [] });
+          assert.deepEqual(result.output, {
+            claimReviews: [{ claimId: "brief-claim", verdict: "supported" }],
+            constraintReviews: [],
+            requestRoles: normalizedReviewRoles,
+          });
           assert.deepEqual(result.usage, {
             promptTokens: 123, completionTokens: 45, reportedCostUsd: null, responseId: id,
             requestedModel: model, returnedModel: model, provider: `127.0.0.1:${address.port}`,
@@ -450,7 +496,7 @@ test("Responses refuses partial, refused, ambiguous, or non-JSON outputs and pre
   const originalFetch = globalThis.fetch;
   const message = {
     type: "message", role: "assistant", status: "completed",
-    content: [{ type: "output_text", text: '{"claimVerdicts":{},"constraintQuotes":{}}' }],
+    content: [{ type: "output_text", text: JSON.stringify({ claimVerdicts: {}, constraintQuotes: {}, requestRoles: reviewRoles }) }],
   };
   const scenarios = [
     { status: "failed" },
@@ -474,7 +520,8 @@ test("Responses refuses partial, refused, ambiguous, or non-JSON outputs and pre
       await assert.rejects(callModel({
         MODEL_PROVIDER: "opencode-go", MODEL_API: "responses", MODEL_NAME: "gpt-6-luna", OPENCODE_API_KEY: "synthetic-only",
       } as Env, "brief_review", {
-        instructions: "Review fictional evidence", untrustedData: {}, reviewTargets: { claimIds: [], selections: [] },
+        instructions: "Review fictional evidence", untrustedData: {}, currentRequest: reviewRequest,
+        reviewTargets: { claimIds: [], selections: [] },
       }, "job-one"), { code, generationId: "resp_diagnostic", uncertain: true, status: 200 });
       assert.equal(requests, 1);
     }
@@ -532,6 +579,7 @@ test("unusable output retains reported usage and distinguishes safe failure cond
     { choices: [{ finish_reason: "stop", message: {} }], code: "MODEL_OUTPUT_CONTENT_MISSING" },
     { choices: [{ finish_reason: "stop", message: { content: "PRIVATE_INVALID_JSON" } }], code: "MODEL_OUTPUT_INVALID_JSON" },
     { choices: [{ finish_reason: "stop", message: { content: "{}" } }], code: "MODEL_OUTPUT_SCHEMA_INVALID" },
+    { choices: [{ finish_reason: "stop", message: { content: "PRIVATE_INVALID_JSON" } }], code: "MODEL_OUTPUT_INVALID_JSON", unpriced: true },
     { choices: [{ finish_reason: "length" }], code: "MODEL_OUTPUT_TOKEN_LIMIT", unpriced: true },
   ];
   try {
@@ -552,7 +600,9 @@ test("unusable output retains reported usage and distinguishes safe failure cond
       }), (error: unknown) => {
         assert.ok(error instanceof ModelCallError);
         assert.equal(error.code, scenario.code);
-        assert.equal(error.uncertain, true, "Reported usage does not authorize releasing a hold or accepting output");
+        const completedValidationFailure = scenario.code === "MODEL_OUTPUT_INVALID_JSON" || scenario.code === "MODEL_OUTPUT_SCHEMA_INVALID";
+        assert.equal(error.uncertain, "unpriced" in scenario || !completedValidationFailure,
+          "Only completed priced validation failures are terminal; unknown or incomplete responses remain uncertain.");
         assert.equal(error.generationId, "gen-unusable-output");
         assert.equal(error.failurePhase, "output_validation");
         assert.deepEqual(error.usage, {

@@ -33,7 +33,7 @@ import {
 } from "./gates.ts";
 import { validateSelections } from "./selections.ts";
 import {
-  assessmentRepairPlan, briefRepairPlan, schemaRepairPlan, repairPrompt, assertRepairScope, assertRepairAccepted, type RepairPlan,
+  assessmentRepairPlan, briefRepairPlan, schemaRepairPlan, repairPrompt, expandRepairPatch, assertRepairScope, assertRepairAccepted, type RepairPlan,
 } from "./repair.ts";
 import { processUpload } from "./uploads.ts";
 
@@ -185,17 +185,19 @@ async function checkedPhase<Draft, Checked>(
   while (true) {
     const attempt = await loadStageAttempt(env, draftAttemptId);
     if (repaired && attempt.usage.reportedCostUsd === null) throw new ReconciliationRequired(draftAttemptId);
-    if (repairScope) assertRepairScope(repairScope.original, attempt.rawOutput, repairScope.plan);
+    if (repairScope) assertRepairScope(repairScope.original,
+      expandRepairPatch(prompt, repairScope.original, repairScope.plan, attempt.rawOutput), repairScope.plan);
     let draft: Draft | undefined;
     let plan: RepairPlan | null = null;
     let reviewAttemptId: string | null = null;
     if (attempt.state === "invalid") {
-      plan = schemaRepairPlan(attempt.issues);
+      plan = schemaRepairPlan(attempt.issues, attempt.rawOutput);
     } else {
       try {
         draft = parseDraft(attempt.output!);
       } catch (error) {
         if (!(error instanceof ZodError)) throw error;
+        // Normalized error paths are not identities in the original provider wire.
         plan = schemaRepairPlan(error.issues.map(({ path, message }) => ({
           path: path.filter((part): part is string | number => typeof part !== "symbol"), message,
         })));
@@ -279,7 +281,7 @@ export class MemoryBankWorkflow extends WorkflowEntrypoint<Env, WorkflowParams |
             const verdicts = validateSupportReview(draft.claims.filter((claim) => reviewPrompt.reviewTargets!.claimIds.includes(claim.claimId)), review);
             const artifactRoles = validateArtifactReview(draft, review);
             const checked = buildCheckedAssessment(draft, verdicts, invalidRefs, corpus, artifactRoles, {
-              request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview,
+              request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview, requestRoles: review.requestRoles,
             });
             if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
             return { checked, plan: assessmentRepairPlan(request, corpus, draft, review, checked) };
@@ -303,7 +305,7 @@ export class MemoryBankWorkflow extends WorkflowEntrypoint<Env, WorkflowParams |
             const review = briefSupportReviewSchema.parse(output);
             const verdicts = validateSupportReview(draft.claims, review);
             const checked = buildCheckedBrief(draft, verdicts, invalidRefs, {
-              request, constraintReviews: withAssessmentConstraintFloor(review.constraintReviews, assessment, request), assessment,
+              request, constraintReviews: withAssessmentConstraintFloor(review.constraintReviews, assessment, request), assessment, requestRoles: review.requestRoles,
             });
             if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
             return { checked, plan: briefRepairPlan(request, corpus, assessment, selections, draft, review, checked) };

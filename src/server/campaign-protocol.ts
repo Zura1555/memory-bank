@@ -68,7 +68,7 @@ export interface RuntimeProfile {
   model: string;
   api: string;
   origin: string;
-  serviceTier: string;
+  serviceTier: string | null;
   maxTokens: number;
   stream: boolean;
   reasoning: { effort: string };
@@ -151,7 +151,7 @@ export const runtimeProfileSchema = z.strictObject({
   model: z.string().min(1),
   api: z.string().min(1),
   origin: z.string().url(),
-  serviceTier: z.string().min(1),
+  serviceTier: z.string().min(1).nullable(),
   maxTokens: z.number().int().positive(),
   stream: z.boolean(),
   reasoning: z.strictObject({ effort: z.string().min(1) }),

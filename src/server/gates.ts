@@ -1,8 +1,8 @@
-import type { ArtifactReview, AssessmentResult, BriefConstraintReview, BriefResult, BriefDisposition, Claim, CaseAssessment, Lead, MissingEvidenceReview, RequestConstraints, SupportVerdict } from "../shared/protocol.ts";
+import type { ArtifactReview, AssessmentResult, BriefConstraintReview, BriefResult, BriefDisposition, Claim, CaseAssessment, Lead, MissingEvidenceReview, RequestConstraints, RequestRole, SupportVerdict } from "../shared/protocol.ts";
 import { EvidenceUnavailable, type CorpusSnapshot } from "./corpus.ts";
 import type { AssessmentDraft, AssessmentReview, BriefDraft, SupportReview } from "./schemas.ts";
-import { artifactReviewsSchema, briefSupportReviewSchema, missingEvidenceRequestsSchema, missingEvidenceReviewSchema, obligationClaimText, requestConstraintsSchema } from "./schemas.ts";
-import { boundAssessmentQuotes, completeRequestQuotes } from "./request-constraints.ts";
+import { artifactReviewsSchema, assessmentGoalsSchema, briefSupportReviewSchema, missingEvidenceRequestsSchema, missingEvidenceReviewSchema, obligationClaimText, requestConstraintDisagreementsSchema, requestConstraintsSchema, requestRolesSchema } from "./schemas.ts";
+import { boundAssessmentQuotes, compareRequestConstraints, completeRequestQuotes, completeRequestRoles, pureAssessmentGoalQuotes, requestConstraintDraft, requestSpans } from "./request-constraints.ts";
 import { invalidSourceHistoryQualifications, isSourceHistoryQualification } from "./source-history.ts";
 import { REQUIRED_OPERATION_CHECKS } from "../shared/operations.ts";
 
@@ -149,21 +149,22 @@ function validClaimReferences(claims: Claim[], request: string, corpus: CorpusSn
 export function validateAssessmentDraft(draft: AssessmentDraft, request: string, corpus: CorpusSnapshot): Set<string> {
   assertCaseReferences(draft, corpus);
   const claimById = new Map(draft.claims.map((claim) => [claim.claimId, claim]));
+  const spanQuotes = new Set(requestSpans(request).map((span) => span.text));
   for (const row of draft.comparisons) {
-    const requirement = row.requirementClaimId === null ? null : claimById.get(row.requirementClaimId);
     const evidence = claimById.get(row.evidenceClaimId);
     const assessment = claimById.get(row.assessmentClaimId);
     const implication = claimById.get(row.implicationClaimId);
     if (![...draft.leads, ...draft.contrasts].some((item) => item.caseId === row.caseId)) {
       throw new GateFailure("INVALID_COMPARISON_SCOPE", "Comparisons must describe a lead or contrast.");
     }
-    if ((row.requirementClaimId !== null && (requirement?.kind !== "interpretation" || requirement.requestQuotes.length !== 1))
-      || (row.requirementClaimId === null && row.relation !== "unknown")
+    if (Object.hasOwn(row, "requirementClaimId")
+      || (row.requirementQuote !== null && (typeof row.requirementQuote !== "string" || !spanQuotes.has(row.requirementQuote)))
+      || (row.requirementQuote === null && row.relation !== "unknown")
       || evidence?.kind !== "source_fact" || assessment?.kind !== "interpretation"
       || implication?.kind !== (row.implicationEffect === "checked_decision" ? "recommendation" : "interpretation")
       || ![evidence, assessment, implication].every((item) => item?.sourceRefs.some((ref) => ref.caseId === row.caseId))
       || !assessment.dependsOnClaimIds.includes(row.evidenceClaimId)
-      || (row.requirementClaimId !== null && !assessment.dependsOnClaimIds.includes(row.requirementClaimId))
+      || (row.requirementQuote !== null && !assessment.requestQuotes.includes(row.requirementQuote))
       || !implication.dependsOnClaimIds.includes(row.assessmentClaimId)) {
       throw new GateFailure("INVALID_COMPARISON_CLAIMS", "Comparison facts, relation, and reuse implication require scoped, dependent reviewed claims; absent requirements are unknown.");
     }
@@ -180,7 +181,8 @@ export function validateAssessmentDraft(draft: AssessmentDraft, request: string,
     ...draft.contrasts.flatMap((item) => item.reasonClaimIds),
     ...draft.clarifyingClaimIds,
     ...draft.missingEvidenceRequests.map((item) => item.claimId),
-    ...draft.comparisons.flatMap((row) => [row.evidenceClaimId, row.assessmentClaimId, row.implicationClaimId, ...(row.requirementClaimId === null ? [] : [row.requirementClaimId])]),
+    ...(draft.assessmentGoals ?? []).flatMap((goal) => [goal.claimId, ...(claimById.get(goal.claimId)?.dependsOnClaimIds ?? [])]),
+    ...draft.comparisons.flatMap((row) => [row.evidenceClaimId, row.assessmentClaimId, row.implicationClaimId]),
   ];
   if (!allIdsExist(claimLinks, claimById)) throw new GateFailure("UNKNOWN_CLAIM_REFERENCE", "The assessment references a missing claim.");
   const assigned = new Set(claimLinks);
@@ -337,14 +339,25 @@ function operationObligationsAreBound(
     for (const condition of [...decision.adaptations, ...decision.checks]) {
       if (completeRequestQuotes(request, condition.requestQuotes).some((quote) => !localQuotes.has(quote))) return false;
     }
+    if (decision.checks.length !== work.verificationClaimIds.length) return false;
+    for (const [index, check] of decision.checks.entries()) {
+      const claimId = work.verificationClaimIds[index];
+      const claim = claims.get(claimId);
+      let requirementIndex = 0;
+      for (const obligation of decision.obligations) {
+        if (!obligation.checkClaimIds.includes(claimId)) continue;
+        const requirement = check.requirements[requirementIndex++];
+        if (!requirement || obligation.checkKind !== check.kind
+          || requirement.requirement !== obligation.requirement || requirement.requestQuote !== obligation.requestQuote) return false;
+      }
+      if (check.requirements.length !== requirementIndex || claim?.kind !== "recommendation" || claim.text !== check.text
+        || !sameReferences(claim.sourceRefs, check.sourceRefs)
+        || claim.requestQuotes.length !== check.requestQuotes.length
+        || claim.requestQuotes.some((quote, quoteIndex) => quote !== check.requestQuotes[quoteIndex])) return false;
+    }
     if (decision.disposition === null) return decision.obligations.length === 0;
     if (decision.disposition !== "reuse" && (decision.operation === null || REQUIRED_OPERATION_CHECKS[decision.operation].some((kind) =>
-      !decision.checks.some((check) => check.kind === kind && work.verificationClaimIds.some((id) => {
-        const claim = claims.get(id);
-        return claim?.kind === "recommendation" && claim.text === check.text
-          && sameReferences(claim.sourceRefs, check.sourceRefs)
-          && claim.requestQuotes.length === check.requestQuotes.length && claim.requestQuotes.every((quote, index) => quote === check.requestQuotes[index]);
-      }))))) return false;
+      !decision.checks.some((check) => check.kind === kind)))) return false;
     if ([...localQuotes].some((quote) => !decision.obligations.some((obligation) => obligation.requestQuote === quote))) return false;
     const obligationIds = new Set<string>();
     const obligationKeys = new Set<string>();
@@ -394,7 +407,7 @@ export function buildCheckedAssessment(
   invalidRefs: Set<string>,
   corpus: CorpusSnapshot,
   artifactReviews: Map<string, ArtifactReview>,
-  requirementReview: { request: string; constraints: RequestConstraints; missingEvidenceReview: MissingEvidenceReview },
+  requirementReview: { request: string; constraints: RequestConstraints; missingEvidenceReview: MissingEvidenceReview; requestRoles?: RequestRole[] },
 ): AssessmentResult {
   const reviewEntries = [...artifactReviews.entries()];
   if (reviewEntries.some(([key, review]) => key !== `${review.caseId}/${review.artifactId}`)
@@ -428,23 +441,58 @@ export function buildCheckedAssessment(
   } catch {
     throw new GateFailure("INVALID_REQUEST_CONSTRAINT_REVIEW", "A request-constraint inventory omits part of a selected sentence.");
   }
+  const roles = requirementReview.requestRoles;
+  const goals = draft.assessmentGoals ?? [];
+  if ((roles !== undefined && (!requestRolesSchema.safeParse(roles).success || !completeRequestRoles(requirementReview.request, roles)))
+    || !assessmentGoalsSchema.safeParse(goals).success
+    || new Set(goals.map((goal) => goal.claimId)).size !== goals.length) {
+    throw new GateFailure("INVALID_REQUEST_CONSTRAINT_REVIEW", "Request roles need complete exact spans and unique assessment-answer links.");
+  }
+  const goalQuotes = pureAssessmentGoalQuotes(requirementReview.request, roles);
+  const reviewedQuotes = new Set(Object.values(constraints.data).flat());
+  const producerQuotes = new Set(Object.values(draftConstraints.data).flat());
+  let roleConflict = (draft.assessmentGoals !== undefined && roles === undefined)
+    || (roles !== undefined && draft.assessmentGoals === undefined);
+  for (const role of roles ?? []) {
+    const needsGoal = role.role === "assessment_goal" || role.role === "mixed";
+    const needsConstraint = role.role === "constraint" || role.role === "mixed"
+      || (role.role === "assessment_goal" && !goalQuotes.has(role.requestQuote));
+    if (role.role === "uncertain"
+      || needsGoal !== goals.some((goal) => goal.requestQuote === role.requestQuote)
+      || needsConstraint !== reviewedQuotes.has(role.requestQuote)
+      || needsConstraint !== producerQuotes.has(role.requestQuote)) roleConflict = true;
+  }
   const knownArtifacts = new Set(corpus.manifest.cases.flatMap((item) => item.artifacts.map((artifact) => `${item.caseId}/${artifact.artifactId}`)));
   if ([...artifactReviews.keys()].some((key) => !knownArtifacts.has(key))
     || draft.cases.some((item) => item.artifactWork.some((work) => !artifactReviews.has(`${item.caseId}/${work.artifactId}`)))) {
     throw new GateFailure("INCOMPLETE_ARTIFACT_REVIEW", "Missing or unknown artifact-role review.");
   }
-  let requirementConflict = (Object.keys(constraints.data) as (keyof RequestConstraints)[])
-    .some((dimension) => constraints.data[dimension].some((quote) => !draftConstraints.data[dimension].includes(quote))
-      || draftConstraints.data[dimension].some((quote) => !constraints.data[dimension].includes(quote)));
+  const agreement = compareRequestConstraints(draftConstraints.data, constraints.data);
+  const spanQuotes = new Set(requestSpans(requirementReview.request).map((span) => span.text));
+  let requirementConflict = agreement.disagreements.length > 0 || roleConflict;
+  const draftClaims = new Map(draft.claims.map((claim) => [claim.claimId, claim]));
   for (const row of draft.comparisons) {
-    if ((row.requirementClaimId === null) !== (constraints.data[row.dimension].length === 0)
-      || (row.requirementClaimId === null) !== (draftConstraints.data[row.dimension].length === 0)) {
+    if (Object.hasOwn(row, "requirementClaimId") || agreement.disagreements.some((item) => item.dimension === row.dimension)
+      || (row.requirementQuote === null
+        ? constraints.data[row.dimension].length !== 0 || draftConstraints.data[row.dimension].length !== 0 || row.relation !== "unknown"
+        : typeof row.requirementQuote !== "string" || !spanQuotes.has(row.requirementQuote)
+          || !constraints.data[row.dimension].includes(row.requirementQuote) || !draftConstraints.data[row.dimension].includes(row.requirementQuote))
+      || (row.requirementQuote !== null && !draftClaims.get(row.assessmentClaimId)?.requestQuotes.includes(row.requirementQuote))) {
       rejected.add(row.assessmentClaimId);
       requirementConflict = true;
     }
   }
-  const draftClaims = new Map(draft.claims.map((claim) => [claim.claimId, claim]));
   for (const id of invalidMissingEvidenceRequests(draft, draftClaims, corpus)) rejected.add(id);
+  for (const goal of goals) {
+    const answer = draftClaims.get(goal.claimId);
+    if (!roles?.some((role) => role.requestQuote === goal.requestQuote && (role.role === "assessment_goal" || role.role === "mixed"))
+      || answer?.kind !== "interpretation" || answer.requestQuotes.length !== 1 || answer.requestQuotes[0] !== goal.requestQuote
+      || answer.dependsOnClaimIds.length === 0
+      || answer.sourceRefs.some((ref) => !answer.dependsOnClaimIds.some((id) => {
+        const fact = draftClaims.get(id);
+        return fact?.kind === "source_fact" && sameReferences(fact.sourceRefs, [ref]);
+      }))) rejected.add(goal.claimId);
+  }
   for (const item of draft.cases) {
     for (const work of item.artifactWork) {
       const review = artifactReviews.get(`${item.caseId}/${work.artifactId}`)!;
@@ -464,6 +512,9 @@ export function buildCheckedAssessment(
         throw new GateFailure("INVALID_ARTIFACT_DECISION_REVIEW", "Decision review has mismatched disposition, missing reasons or invalid evidence.");
       }
       if (work.disposition !== null && review.role !== "starting_point") rejected.add(work.dispositionClaimId);
+      if ((!agreement.coverageAgrees || roleConflict) && work.disposition !== null) rejected.add(work.dispositionClaimId);
+      if (work.decision.requestQuotes.some((quote) => goalQuotes.has(quote))
+        || work.decision.obligations.some((obligation) => goalQuotes.has(obligation.requestQuote))) rejected.add(work.dispositionClaimId);
       if (!operationObligationsAreBound(work, draftClaims, requirementReview.request, corpus)) rejected.add(work.dispositionClaimId);
     }
   }
@@ -504,8 +555,9 @@ export function buildCheckedAssessment(
   }
   const structuredInterpretations = new Set([
     ...draft.cases.flatMap((item) => [...item.outcomeClaimIds, ...item.artifactWork.flatMap((work) => work.claimIds)]),
-    ...draft.comparisons.flatMap((row) => [row.requirementClaimId, row.assessmentClaimId, row.implicationClaimId]),
+    ...draft.comparisons.flatMap((row) => [row.assessmentClaimId, row.implicationClaimId]),
     ...draft.missingEvidenceRequests.map((item) => item.claimId),
+    ...goals.map((goal) => goal.claimId),
   ]);
   for (const claim of draft.claims) {
     if (claim.kind === "recommendation" && !offeringIds.has(claim.claimId)) rejected.add(claim.claimId);
@@ -516,6 +568,12 @@ export function buildCheckedAssessment(
     for (const claimId of item.reasonClaimIds) if (draftClaims.get(claimId)?.kind !== "source_fact") rejected.add(claimId);
   }
   let checked = supportedClaims(draft.claims, decisionVerdicts, rejected);
+  if (goals.some((goal) => !checked.accepted.has(goal.claimId))) {
+    requirementConflict = true;
+    for (const item of draft.cases) for (const work of item.artifactWork) {
+      if (work.disposition !== null) rejected.add(work.dispositionClaimId);
+    }
+  }
   for (const item of draft.cases) for (const work of item.artifactWork) {
     // Every proposed change and required check is decisive. Historical truth
     // alone cannot approve a disposition when one of these was rejected.
@@ -533,7 +591,9 @@ export function buildCheckedAssessment(
     }));
     if (reasons.length === 0 && review.reasons.length === 0) reasons.push({
       target: "disposition",
-      explanation: "Server gate: the proposed disposition lacks a supported starting-point role or complete, owned atomic-obligation coverage.",
+      explanation: agreement.coverageAgrees
+        ? "Server gate: the proposed disposition lacks a supported starting-point role or complete, owned atomic-obligation coverage."
+        : "Server gate: draft and independent review disagree on request-quotation coverage; implementation work is withheld until its current-request bounds are established.",
       sourceRefs: review.decision.historicalEvidence, requestQuotes: review.decision.requestQuotes,
     });
     return { ...review, reasons: [...review.reasons, ...reasons].slice(0, 8) };
@@ -590,7 +650,7 @@ export function buildCheckedAssessment(
   const contrasts = draft.contrasts.filter((item) => keepAll(item.reasonClaimIds, checked.accepted));
   const complete = [...corpus.caseAvailability.values()].every((state) => state === "available");
   const negativeExplanation = draft.comparisons.some((row) => row.relation !== "match"
-    && keepAll([row.evidenceClaimId, row.assessmentClaimId, row.implicationClaimId, ...(row.requirementClaimId === null ? [] : [row.requirementClaimId])], checked.accepted))
+    && keepAll([row.evidenceClaimId, row.assessmentClaimId, row.implicationClaimId], checked.accepted))
     || draft.cases.some((item) => item.artifactWork.some((work) => work.disposition === null && checked.accepted.has(work.dispositionClaimId)));
   const noUsefulPrecedent = complete && invalidRefs.size === 0 && !requirementConflict && negativeExplanation
     && missingEvidenceReview.data.verdict === "supported"
@@ -601,7 +661,7 @@ export function buildCheckedAssessment(
   const conclusion = leads.length > 0 ? "precedent_found" : noUsefulPrecedent ? "no_useful_precedent" : "cannot_be_established";
   const visibleCases = new Set([...leads, ...contrasts].map((item) => item.caseId));
   const comparisons = draft.comparisons.filter((row) => (visibleCases.has(row.caseId) || row.relation !== "match")
-    && keepAll([row.evidenceClaimId, row.assessmentClaimId, row.implicationClaimId, ...(row.requirementClaimId === null ? [] : [row.requirementClaimId])], checked.accepted));
+    && keepAll([row.evidenceClaimId, row.assessmentClaimId, row.implicationClaimId], checked.accepted));
   const claimById = new Map(checked.visible.map((claim) => [claim.claimId, claim]));
   // Prefer checks on current leads; never manufacture an action to fill a slot.
   const orderedCases = [...leads.map((lead) => cases.find((item) => item.caseId === lead.caseId)!), ...cases.filter((item) => !leads.some((lead) => lead.caseId === item.caseId))];
@@ -618,6 +678,9 @@ export function buildCheckedAssessment(
     missingEvidenceReview: missingEvidenceReview.data,
     comparisons,
     requestConstraints: constraints.data,
+    ...(roles === undefined ? {} : { requestRoles: roles }),
+    ...(draft.assessmentGoals === undefined ? {} : { assessmentGoals: goals.filter((goal) => checked.accepted.has(goal.claimId)) }),
+    ...(agreement.disagreements.length ? { requestConstraintDisagreements: agreement.disagreements } : {}),
     artifactReviews: explainedReviews,
     nextActions,
     cases,
@@ -658,7 +721,7 @@ export function buildCheckedBrief(
   draft: BriefDraft,
   verdicts: Map<string, SupportVerdict>,
   invalidRefs: Set<string>,
-  requirementReview: { request: string; constraintReviews: BriefConstraintReview[]; assessment?: AssessmentResult },
+  requirementReview: { request: string; constraintReviews: BriefConstraintReview[]; assessment?: AssessmentResult; requestRoles?: RequestRole[] },
 ): BriefResult {
   const reviews = briefSupportReviewSchema.shape.constraintReviews.safeParse(requirementReview.constraintReviews);
   const identity = (item: { caseId: string; artifactId: string; versionId: string }) => `${item.caseId}/${item.artifactId}/${item.versionId}`;
@@ -669,6 +732,15 @@ export function buildCheckedBrief(
     || reviews.data.some((item) => item.requestQuotes.some((quote) => !requirementReview.request.includes(quote)))) {
     throw new GateFailure("INVALID_BRIEF_CONSTRAINT_REVIEW", "Every selected brief item requires an independent exact request-constraint inventory.");
   }
+  const roles = requirementReview.requestRoles;
+  if (roles !== undefined && (!requestRolesSchema.safeParse(roles).success || !completeRequestRoles(requirementReview.request, roles))) {
+    throw new GateFailure("INVALID_BRIEF_CONSTRAINT_REVIEW", "The brief requires a complete independent request-role inventory.");
+  }
+  const goalQuotes = pureAssessmentGoalQuotes(requirementReview.request, roles);
+  const assessmentRoles = requirementReview.assessment?.requestRoles;
+  const roleConflict = roles?.some((role) => role.role === "uncertain"
+    || (assessmentRoles !== undefined && !assessmentRoles.some((previous) => previous.requestQuote === role.requestQuote && previous.role === role.role)))
+    || (assessmentRoles !== undefined && roles === undefined);
   const rejected = new Set(invalidRefs);
   const supported = supportedClaims(draft.claims, verdicts, rejected);
   const claims = new Map(draft.claims.map((claim) => [claim.claimId, claim]));
@@ -677,6 +749,10 @@ export function buildCheckedBrief(
       const claim = claims.get(id);
       return claim?.kind === "recommendation" ? [claim] : [];
     });
+    if (roleConflict || inventory.get(identity(item))!.some((quote) => goalQuotes.has(quote))
+      || recommendations.some((claim) => claim.requestQuotes.some((quote) => goalQuotes.has(quote)))) {
+      for (const claim of recommendations) rejected.add(claim.claimId);
+    }
     if (requirementReview.assessment) {
       const work = requirementReview.assessment.cases.find((candidate) => candidate.caseId === item.caseId)?.artifactWork.find((candidate) => candidate.artifactId === item.artifactId);
       if (!work?.disposition || work.disposition !== item.disposition) {
@@ -719,11 +795,15 @@ export function buildCheckedBrief(
     ...kept,
     claims: checked.visible,
     constraintReviews: reviews.data.filter((review) => keptIdentities.has(identity(review))),
+    ...(roles === undefined ? {} : { requestRoles: roles }),
     withheldClaimCount: checked.withheld,
   };
 }
 
 export function revalidateAssessment(result: AssessmentResult, request: string, corpus: CorpusSnapshot): AssessmentResult {
+  if (result.comparisons.some((row) => !Object.hasOwn(row, "requirementQuote") || Object.hasOwn(row, "requirementClaimId"))) {
+    throw new EvidenceUnavailable("Stored comparisons lack direct current-request quotation provenance; a new checked assessment is needed.");
+  }
   if (!missingEvidenceReviewSchema.safeParse(result.missingEvidenceReview).success || !missingEvidenceRequestsSchema.safeParse(result.missingEvidenceRequests).success) {
     throw new EvidenceUnavailable("Required independent missing-evidence review is unavailable; a new checked assessment is needed.");
   }
@@ -738,8 +818,17 @@ export function revalidateAssessment(result: AssessmentResult, request: string, 
   if (result.cases.some((item) => item.artifactWork.some((work) => work.availability !== "unavailable" && !reviewedPairs.has(`${item.caseId}/${work.artifactId}`)))) {
     throw new EvidenceUnavailable("Required independent artifact-role review is incomplete.");
   }
+  let draftConstraints = result.requestConstraints;
+  if (result.requestConstraintDisagreements !== undefined) {
+    const inventory = requestConstraintsSchema.safeParse(result.requestConstraints);
+    const disagreements = requestConstraintDisagreementsSchema.safeParse(result.requestConstraintDisagreements);
+    const original = inventory.success && disagreements.success ? requestConstraintDraft(inventory.data, disagreements.data) : null;
+    if (!original) throw new EvidenceUnavailable("Stored request-classification disagreement is invalid; a new checked assessment is needed.");
+    draftConstraints = original;
+  }
   const draft: AssessmentDraft = {
     ...result,
+    requestConstraints: draftConstraints,
     cases: result.cases.map((item) => ({
       ...item,
       artifactWork: item.artifactWork.flatMap((work) => {
@@ -753,7 +842,7 @@ export function revalidateAssessment(result: AssessmentResult, request: string, 
   const verdicts = new Map(result.claims.map((claim) => [claim.claimId, "supported" as const]));
   const artifactReviews = new Map(reviewed.data.map((item) => [`${item.caseId}/${item.artifactId}`, item]));
   try {
-    const checked = buildCheckedAssessment(draft, verdicts, validClaimReferences(result.claims, request, corpus), corpus, artifactReviews, { request, constraints: result.requestConstraints, missingEvidenceReview: result.missingEvidenceReview });
+    const checked = buildCheckedAssessment(draft, verdicts, validClaimReferences(result.claims, request, corpus), corpus, artifactReviews, { request, constraints: result.requestConstraints, missingEvidenceReview: result.missingEvidenceReview, requestRoles: result.requestRoles });
     // Revalidation may withhold stale evidence, never upgrade a stored uncertain conclusion.
     if (result.conclusion === "cannot_be_established" && checked.conclusion === "no_useful_precedent") checked.conclusion = result.conclusion;
     checked.withheldClaimCount += result.withheldClaimCount;
@@ -770,7 +859,7 @@ export function revalidateBrief(result: BriefResult, request: string, corpus: Co
   const verdicts = new Map(result.claims.map((claim) => [claim.claimId, "supported" as const]));
   let checked: BriefResult;
   try {
-    checked = buildCheckedBrief(result, verdicts, validClaimReferences(result.claims, request, corpus), { request, constraintReviews: result.constraintReviews, assessment });
+    checked = buildCheckedBrief(result, verdicts, validClaimReferences(result.claims, request, corpus), { request, constraintReviews: result.constraintReviews, assessment, requestRoles: result.requestRoles });
   } catch (error) {
     if (error instanceof GateFailure && error.code === "INVALID_BRIEF_CONSTRAINT_REVIEW") {
       throw new EvidenceUnavailable("Required independent brief-constraint review is unavailable; a new checked brief is needed.");

@@ -42,9 +42,9 @@ function wire(options: {
 } = {}) {
   const judgments = Object.fromEntries(targets().claimIds.map((claimId) => [claimId, { verdict: "supported", reason: null }]));
   return {
-    requestConstraints: {
-      product_version: [], environment: [], scale: [], identity_access: [], recovery_operations: [],
-    },
+    requestRoles: Object.fromEntries(requestSpans(request).map((span) => [span.spanId, {
+      role: "constraint", dimensions: ["recovery_operations"],
+    }])),
     missingEvidenceReview: { verdict: "supported", reason: null },
     claimJudgments: { ...judgments, ...options.judgments },
     decisions: {
@@ -154,10 +154,9 @@ test("a supported numeric cap does not cover a separate nonnumeric item-identity
   const requirementSpan = requestSpans(combinedRequest).find((span) => span.text === requirement)!;
   const schema = reviewSchema(targets(), combinedRequest);
   const parsed = schema.parse({
-    requestConstraints: {
-      product_version: [], environment: [], scale: [requestSpans(combinedRequest)[0].spanId],
-      identity_access: [requestSpans(combinedRequest)[1].spanId], recovery_operations: [],
-    },
+    requestRoles: Object.fromEntries(requestSpans(combinedRequest).map((span, index) => [span.spanId, {
+      role: "constraint", dimensions: [index === 0 ? "scale" : "identity_access"],
+    }])),
     missingEvidenceReview: { verdict: "supported", reason: null },
     claimJudgments: {
       [historyClaimId]: { verdict: "supported", reason: null },

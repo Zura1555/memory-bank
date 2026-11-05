@@ -4,6 +4,8 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import * as z from 'zod';
 import { MODEL_REQUEST_TIMEOUT_MS, EXPOSED_PHASE_TIMEOUT_MS } from '../src/server/model-deadlines.ts';
 import {
@@ -16,6 +18,7 @@ const protocolPath = 'evaluation/issue32-exposed-g-protocol.json';
 const candidateId = 'memory-bank-issue32-round2';
 const excludedDirectories = new Set(['.git', '.cloudflare', '.wrangler', '.agents', 'node_modules', '__pycache__', 'dist', 'coverage', 'artifacts', '.local']);
 const pipelineVersion = 'bounded-repair-v1';
+const mono = () => Number(process.hrtime.bigint()) / 1e6;
 
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const freezeSchema = z.strictObject({
@@ -296,6 +299,61 @@ async function saveBytes(out, filename, bytes) {
   return sha256;
 }
 
+function recordProviderFailure(record, error, phase) {
+  record.failure = ['Error', 'TypeError', 'AbortError', 'TimeoutError'].includes(error?.name) ? error.name : 'Error';
+  record.failurePhase = phase;
+  record.failureCause = error?.name === 'TimeoutError' ? 'deadline_exceeded'
+    : error?.name === 'AbortError' ? 'aborted' : 'transport_error';
+  record.failureCode = null;
+  for (let cause = error, depth = 0; cause && depth < 3; cause = cause.cause, depth += 1) {
+    if (['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_ABORTED',
+      'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+      'Z_DATA_ERROR', 'Z_BUF_ERROR'].includes(cause.code)) {
+      record.failureCode = cause.code;
+      break;
+    }
+  }
+}
+
+export async function relayProviderResponse(response, downstream, record, capture, failed) {
+  record.headersReceived = mono();
+  record.httpStatus = response.status;
+  const generationId = response.headers.get('x-generation-id');
+  record.generationId = /^(?:gen-|chatcmpl-|msg_|resp_)[A-Za-z0-9_-]{1,251}$/u.test(generationId ?? '')
+    && generationId.length <= 255 ? generationId : null;
+  const headers = new Headers(response.headers);
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  headers.delete('transfer-encoding');
+  downstream.writeHead(response.status, Object.fromEntries(headers));
+  downstream.flushHeaders();
+  record.receivedBytes = 0;
+  const chunks = [];
+  let phase = 'response_body';
+  const captured = new Transform({
+    transform(chunk, _encoding, callback) {
+      chunks.push(chunk);
+      record.receivedBytes += chunk.byteLength;
+      callback(null, chunk);
+    },
+    flush(callback) {
+      record.bodyReceived = mono();
+      record.responseBytes = record.receivedBytes;
+      phase = 'response_capture';
+      // Successful HTTP EOF must wait for immutable capture and spend checks.
+      capture(Buffer.concat(chunks, record.receivedBytes)).then(() => callback(), callback);
+    },
+  });
+  try {
+    await pipeline(response.body ? Readable.fromWeb(response.body) : Readable.from([]), captured, downstream);
+    record.responseDelivered = mono();
+  } catch (error) {
+    recordProviderFailure(record, error, phase);
+    failed(error, phase);
+    downstream.destroy();
+  }
+}
+
 async function settle(api, pool, operator, jobId, phase) {
   const rows = (await pool.query("SELECT * FROM phase_reservations WHERE job_id=$1 AND phase=$2 AND state='held'", [jobId, phase])).rows;
   for (const row of rows) {
@@ -362,6 +420,7 @@ async function runPaid(options) {
   let campaignAborted = false;
   const events = [];
   const providerRecords = [];
+  const providerTransfers = [];
   const summaries = [];
   const runCaptureDirectory = join(out, plan.qualificationEligible ? 'run-captures' : 'diagnostic-captures');
   await mkdir(runCaptureDirectory, { mode: 0o700 });
@@ -428,7 +487,6 @@ async function runPaid(options) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(postgresContainer)) throw new Error('INVALID_POSTGRES_CONTAINER_NAME');
     const { Miniflare, convertV4MiniflareOptions, Response: MFResponse } = await import(pathToFileURL(join(repoRoot, 'node_modules/miniflare/dist/src/index.js')));
     const pg = (await import(pathToFileURL(join(repoRoot, 'node_modules/pg/lib/index.js')))).default;
-    const mono = () => Number(process.hrtime.bigint()) / 1e6;
     operatorToken = randomBytes(32).toString('hex');
     const operator = { Authorization: `Bearer ${operatorToken}`, 'Content-Type': 'application/json' };
     pool = new pg.Pool({ connectionString: databaseUrl.toString(), max: 1 });
@@ -440,18 +498,20 @@ async function runPaid(options) {
       events.push({ hostMonotonicMs: mono(), ...await request.json() });
       return new MFResponse(null, { status: 204 });
     };
-    const outbound = async (request) => {
+    const outbound = async (request, downstream) => {
       const relayEntered = mono();
       if (!paidAdmission || stopUpstream || campaignAborted || paidCalls >= plan.approvedMaxCalls) {
         throw new Error('UNAPPROVED_PROVIDER_DISPATCH');
       }
       const profile = candidate.profile;
       const endpoint = `${profile.origin}/api/v1/chat/completions`;
-      assert.equal(request.url, endpoint);
-      const requestBody = await request.text();
+      assert.equal(request.headers.host, new URL(profile.origin).host);
+      assert.equal(request.url, '/api/v1/chat/completions');
+      assert.equal(request.method, 'POST');
+      const requestBody = await new Response(Readable.toWeb(request)).text();
       const body = JSON.parse(requestBody);
       assert.equal(body.model, profile.model);
-      assert.equal(body.service_tier, profile.serviceTier);
+      assert.equal(body.service_tier, profile.serviceTier ?? undefined);
       assert.equal(body.stream, profile.stream);
       assert.equal(body.max_tokens, profile.maxTokens);
       assert.deepEqual(body.provider, {
@@ -471,39 +531,32 @@ async function runPaid(options) {
       try {
         const response = await fetch(endpoint, {
           method: 'POST',
-          headers: { Authorization: request.headers.get('Authorization'), 'Content-Type': 'application/json' },
+          headers: { Authorization: request.headers.authorization, 'Content-Type': 'application/json' },
           body: requestBody,
           redirect: 'error',
           signal: AbortSignal.timeout(MODEL_REQUEST_TIMEOUT_MS),
         });
-        record.headersReceived = mono();
-        record.httpStatus = response.status;
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        record.bodyReceived = mono();
-        record.responseBytes = bytes.byteLength;
-        await saveBytes(out, `call-${index}-${stage}-response.json`, bytes);
-        let envelope;
-        try { envelope = JSON.parse(new TextDecoder().decode(bytes)); } catch {}
-        record.finishReason = envelope?.choices?.[0]?.finish_reason ?? null;
-        record.usage = envelope?.usage ?? null;
-        record.generationId = envelope?.id ?? response.headers.get('x-generation-id');
-        const cost = envelope?.usage?.cost;
-        const costKnown = Number.isFinite(cost) && cost >= 0;
-        if (!response.ok || record.finishReason !== 'stop' || !costKnown) stopUpstream = true;
-        if (costKnown) {
-          reportedSpend += cost;
-          assert.ok(reportedSpend <= authorization.authorization.approvedMaxUsd, 'Authorized spend ceiling exceeded');
-        }
-        if (reportedSpend >= authorization.authorization.approvedMaxUsd) stopUpstream = true;
-        const headers = new Headers(response.headers);
-        headers.delete('content-encoding');
-        headers.delete('content-length');
-        record.responseDelivered = mono();
-        return new MFResponse(bytes, { status: response.status, headers });
+        if (!response.ok) stopUpstream = true;
+        await relayProviderResponse(response, downstream, record, async (bytes) => {
+          await saveBytes(out, `call-${index}-${stage}-response.json`, bytes);
+          let envelope;
+          try { envelope = JSON.parse(new TextDecoder().decode(bytes)); } catch {}
+          record.finishReason = envelope?.choices?.[0]?.finish_reason ?? null;
+          record.usage = envelope?.usage ?? null;
+          record.generationId = envelope?.id ?? record.generationId;
+          const cost = envelope?.usage?.cost;
+          const costKnown = Number.isFinite(cost) && cost >= 0;
+          if (!response.ok || record.finishReason !== 'stop' || !costKnown) stopUpstream = true;
+          if (costKnown) {
+            reportedSpend += cost;
+            assert.ok(reportedSpend <= authorization.authorization.approvedMaxUsd, 'Authorized spend ceiling exceeded');
+          }
+          if (reportedSpend >= authorization.authorization.approvedMaxUsd) stopUpstream = true;
+        }, () => { stopUpstream = true; });
       } catch (error) {
-        record.failure = error instanceof Error ? error.name : String(error);
+        if (!record.failure) recordProviderFailure(record, error, record.headersReceived ? 'response_capture' : 'fetch');
         stopUpstream = true;
-        throw error;
+        downstream.destroy();
       }
     };
     const api = async (path, options = {}) => {
@@ -541,7 +594,11 @@ async function runPaid(options) {
       queueConsumers: { 'memory-bank-issue32-round2-exposed-jobs': { maxBatchSize: 1, maxConcurrency: 1, maxRetries: 3 } },
       workflows: { WORKFLOW: { name: 'memory-bank-issue32-round2-exposed-workflow', className: 'MemoryBankWorkflow' } },
       serviceBindings: { DIAGNOSTIC_MARKS: marks },
-      outboundService: outbound,
+      outboundService: { node(request, downstream) {
+        const transfer = outbound(request, downstream);
+        providerTransfers.push(transfer);
+        return transfer;
+      } },
     }));
 
     const bucket = await mf.getR2Bucket('ORIGINALS');
@@ -788,6 +845,8 @@ async function runPaid(options) {
     console.error(JSON.stringify({ stopped: true, error: error instanceof Error ? error.message : String(error), campaignCalls: paidCalls, reportedUsageUsd: reportedSpend }));
     process.exitCode = 1;
   } finally {
+    stopUpstream = true;
+    await Promise.allSettled(providerTransfers);
     if (observer) {
       try { await writeImmutableCapture(out, 'stopped-phase-observations.json', await observer.stop()); } catch { process.exitCode = 1; }
     }
