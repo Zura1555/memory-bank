@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, readlink } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import * as z from 'zod';
 import {
@@ -91,7 +91,7 @@ async function fileTree(root, directory = '', output = []) {
     if (entry.isDirectory()) {
       if (entry.name.startsWith('.')) continue;
       await fileTree(root, path, output);
-    } else if (entry.isFile()) {
+    } else if (entry.isFile() || entry.isSymbolicLink()) {
       output.push(path);
     } else {
       throw new Error(`UNSUPPORTED_CANDIDATE_ENTRY:${path}`);
@@ -103,7 +103,13 @@ async function fileTree(root, directory = '', output = []) {
 async function candidateInventory(repoRoot) {
   const paths = (await fileTree(repoRoot)).sort();
   const files = [];
-  for (const path of paths) files.push({ path, sha256: digest(await readFile(join(repoRoot, path))) });
+  for (const path of paths) {
+    const full = join(repoRoot, path);
+    const bytes = (await lstat(full)).isSymbolicLink()
+      ? Buffer.from(`symlink:${await readlink(full)}`)
+      : await readFile(full);
+    files.push({ path, sha256: digest(bytes) });
+  }
   return { files, sha256: digest(captureBytes(files)) };
 }
 

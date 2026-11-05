@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, readlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -162,7 +162,7 @@ async function sourceTree(root, directory = '', files = []) {
     if (excludedDirectories.has(entry.name) || entry.name.startsWith('.env') || entry.name.startsWith('.dev.vars')) continue;
     if (entry.isDirectory()) {
       if (!entry.name.startsWith('.')) await sourceTree(root, path, files);
-    } else if (entry.isFile()) {
+    } else if (entry.isFile() || entry.isSymbolicLink()) {
       files.push(path);
     } else {
       throw new Error(`UNSUPPORTED_CANDIDATE_ENTRY:${path}`);
@@ -174,7 +174,11 @@ async function sourceTree(root, directory = '', files = []) {
 async function currentSourceInventory(repoRoot) {
   const files = [];
   for (const path of (await sourceTree(repoRoot)).sort()) {
-    files.push({ path, sha256: digest(await readFile(join(repoRoot, path))) });
+    const full = join(repoRoot, path);
+    const bytes = (await lstat(full)).isSymbolicLink()
+      ? Buffer.from(`symlink:${await readlink(full)}`)
+      : await readFile(full);
+    files.push({ path, sha256: digest(bytes) });
   }
   return { files, sha256: digest(jsonBytes(files)) };
 }
