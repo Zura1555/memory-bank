@@ -1,8 +1,8 @@
 import * as z from "zod";
-import type { ArtifactDecision, AssessmentResult, BriefDisposition, ComparisonRow, Selection } from "../shared/protocol.ts";
-import { OPERATION_CHECKS, REQUIRED_OPERATION_CHECKS, renderOperationCheck, type OperationKind } from "../shared/operations.ts";
+import type { ArtifactDecision, AssessmentResult, BriefDisposition, ComparisonRow, RequestConstraints, Selection } from "../shared/protocol.ts";
+import { OPERATION_CHECKS, REQUIRED_OPERATION_CHECKS, renderOperationCheck, type OperationCheckRequirement, type OperationKind } from "../shared/operations.ts";
 import { assessmentPassageIds, type CorpusSnapshot } from "./corpus.ts";
-import { boundAssessmentQuotes, completeRequestQuotes, requestSpans } from "./request-constraints.ts";
+import { boundAssessmentQuotes, completeRequestQuotes, pureAssessmentGoalQuotes, requestSpans } from "./request-constraints.ts";
 import { applySourceHistoryQualifications } from "./source-history.ts";
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/);
@@ -167,6 +167,11 @@ export const requestConstraintsSchema = z.strictObject({
   identity_access: claim.shape.requestQuotes.max(64),
   recovery_operations: claim.shape.requestQuotes.max(64),
 });
+export const requestConstraintDisagreementsSchema = z.array(z.strictObject({
+  dimension: requestConstraintsSchema.keyof(),
+  draftQuotes: claim.shape.requestQuotes.max(64),
+  reviewQuotes: claim.shape.requestQuotes.max(64),
+})).max(5);
 const comparisonFields = {
   dimension: z.enum(["product_version", "environment", "scale", "identity_access", "recovery_operations"]),
   evidence: assessmentClaim.omit({ claimId: true, kind: true, text: true, dependsOnClaimIds: true }).extend({ sourceRefs: z.array(id).length(1) }),
@@ -189,8 +194,19 @@ const missingEvidenceRequest = z.strictObject({
   requestQuotes: claim.shape.requestQuotes.min(1),
 });
 export const missingEvidenceRequestsSchema = z.array(missingEvidenceRequest.omit({ text: true, sourceRefs: true, requestQuotes: true }).extend({ claimId: id })).max(16);
+const assessmentGoal = z.strictObject({
+  requestQuote: claim.shape.requestQuotes.element,
+  text: z.string().min(1).max(1_200),
+  sourceRefs: z.array(id).min(1).max(16),
+});
+export const assessmentGoalsSchema = z.array(assessmentGoal.omit({ text: true, sourceRefs: true }).extend({ claimId: id })).max(16 * 1024);
+export const requestRolesSchema = z.array(z.strictObject({
+  requestQuote: claim.shape.requestQuotes.element,
+  role: z.enum(["constraint", "assessment_goal", "mixed", "uncertain"]),
+})).max(16 * 1024);
 export const assessmentDraftSchema = z.strictObject({
   requestConstraints: requestConstraintsSchema,
+  assessmentGoals: z.array(assessmentGoal).max(16 * 1024).optional(),
   cases: z.array(caseDraft).length(8),
   leads: z.array(lead.omit({ usefulArtifactIds: true }).extend({ comparisons: z.array(comparison).max(24) })).max(3),
   contrasts: z.array(lead.extend({ comparisons: z.array(comparison).max(24) })).max(8),
@@ -212,6 +228,50 @@ function requestQuoteList(request: string, max: number) {
 function requestInventoryFor(request: string) {
   const quotes = requestQuoteList(request, 64).transform((quotes) => completeRequestQuotes(request, quotes));
   return z.strictObject({ product_version: quotes, environment: quotes, scale: quotes, identity_access: quotes, recovery_operations: quotes });
+}
+
+const requestDimensionSchema = requestConstraintsSchema.keyof();
+const requestDimensions = requestDimensionSchema.options;
+const assessmentRequestRoleSchema = z.union([
+  z.strictObject({
+    role: z.enum(["constraint", "mixed"]),
+    dimensions: z.array(requestDimensionSchema).min(1).max(requestDimensions.length),
+  }),
+  z.strictObject({
+    role: z.enum(["assessment_goal", "uncertain"]),
+    dimensions: z.array(requestDimensionSchema).max(0),
+  }),
+]);
+
+function assessmentRequestRolesFor(request: string) {
+  const spans = requestSpans(request);
+  return z.strictObject(Object.fromEntries(spans.map(({ spanId }) => [spanId, assessmentRequestRoleSchema])))
+    .superRefine((roles, context) => {
+      for (const { spanId } of spans) {
+        const dimensions = roles[spanId].dimensions;
+        if (new Set(dimensions).size !== dimensions.length) {
+          context.addIssue({ code: "custom", path: [spanId, "dimensions"], message: "Request dimensions must not be repeated." });
+        }
+      }
+      for (const dimension of requestDimensions) {
+        if (spans.filter(({ spanId }) => roles[spanId].dimensions.includes(dimension)).length > 64) {
+          context.addIssue({ code: "custom", message: `At most 64 request spans may declare ${dimension}.` });
+        }
+      }
+    })
+    .transform((roles) => ({
+      requestRoles: spans.map(({ spanId, text }) => ({ requestQuote: text, role: roles[spanId].role })),
+      requestConstraints: Object.fromEntries(requestDimensions.map((dimension) => [
+        dimension,
+        completeRequestQuotes(request, spans.filter(({ spanId }) => roles[spanId].dimensions.includes(dimension)).map(({ text }) => text)),
+      ])) as RequestConstraints,
+    }));
+}
+
+function requestRolesFor(request: string) {
+  const spans = requestSpans(request);
+  return z.strictObject(Object.fromEntries(spans.map(({ spanId }) => [spanId, requestRolesSchema.element.shape.role])))
+    .transform((roles) => spans.map(({ spanId, text }) => ({ requestQuote: text, role: roles[spanId] })));
 }
 
 function ownedArtifactWorkFor(
@@ -370,8 +430,15 @@ export function assessmentDraftSchemaFor(request: string, sources: { caseId: str
     ]);
   };
   const cases = z.strictObject(Object.fromEntries(sources.map((item) => [item.caseId, rankedCaseFor(item)])));
+  const spans = requestSpans(request);
+  const goalSources = Object.values(artifactSourceRefs).map((refs) => refs.element);
+  const goalAnswer = assessmentGoal.omit({ requestQuote: true }).extend({
+    sourceRefs: z.array(goalSources.length ? z.union(goalSources) : id).min(1).max(goalSources.length ? 16 : 0),
+  });
   return assessmentDraftSchema.omit({ leads: true, contrasts: true }).extend({
     requestConstraints,
+    assessmentGoals: z.strictObject(Object.fromEntries(spans.map(({ spanId }) => [spanId, goalAnswer.nullable()])))
+      .transform((goals) => spans.flatMap(({ spanId, text }) => goals[spanId] === null ? [] : [{ requestQuote: text, ...goals[spanId]! }])),
     cases,
     claims: scopedClaims.length ? z.array(z.union(scopedClaims)).max(400) : assessmentDraftSchema.shape.claims.max(0),
     missingEvidenceRequests: scopedEvidenceRequests.length ? z.array(z.union(scopedEvidenceRequests)).max(16) : assessmentDraftSchema.shape.missingEvidenceRequests.max(0),
@@ -408,7 +475,7 @@ export function assessmentDraftSchemaFor(request: string, sources: { caseId: str
         }] : [];
       }),
     };
-  }).pipe(assessmentDraftSchema);
+  }).pipe(assessmentDraftSchema.extend({ assessmentGoals: z.array(assessmentGoal).max(16 * 1024) }));
 }
 export const briefDraftSchema = z.strictObject({
   reuse: z.array(briefItem).max(32),
@@ -421,6 +488,7 @@ export function briefDraftSchemaFor(request: string, selected: Selection[], corp
   if (selected.length === 0) throw new Error("BRIEF_SELECTION_REQUIRED");
   const labels = assessmentPassageIds(corpus);
   const spans = requestSpans(request);
+  const goalQuotes = pureAssessmentGoalQuotes(request, assessment.requestRoles);
   const inventory = selected.map((item, itemIndex) => {
     const work = assessment.cases.find((candidate) => candidate.caseId === item.caseId)?.artifactWork.find((candidate) => candidate.artifactId === item.artifactId);
     const review = assessment.artifactReviews.find((candidate) => candidate.caseId === item.caseId && candidate.artifactId === item.artifactId);
@@ -437,11 +505,12 @@ export function briefDraftSchemaFor(request: string, selected: Selection[], corp
     });
     const optionalRecommendation = authored.nullable();
     const requiredQuotes = new Set(completeRequestQuotes(request, boundAssessmentQuotes(assessment, item)));
+    if ([...requiredQuotes].some((quote) => goalQuotes.has(quote))) throw new Error("ASSESSMENT_GOAL_BOUND_AS_OPERATION");
     const schema = z.strictObject({
       disposition: z.literal(work.disposition),
       recommendation: authored,
       requestRecommendations: z.strictObject(Object.fromEntries(spans.map((span) => [
-        span.spanId, requiredQuotes.has(span.text) ? authored : optionalRecommendation,
+        span.spanId, goalQuotes.has(span.text) ? z.null() : requiredQuotes.has(span.text) ? authored : optionalRecommendation,
       ]))),
       claims: z.array(authored).max(31),
     });
@@ -514,6 +583,7 @@ export const supportReviewSchema = z.strictObject({
   })).max(400),
 });
 export const briefSupportReviewSchema = supportReviewSchema.extend({
+  requestRoles: requestRolesSchema.optional(),
   constraintReviews: z.array(z.strictObject({
     caseId: id,
     artifactId: id,
@@ -528,27 +598,34 @@ const decisionCondition = z.strictObject({
 function canonicalOperationCheckFor<Operation extends OperationKind>(operation: Operation) {
   const base = z.strictObject({
     kind: operationSchemas[operation].checkKind,
-    text: z.string().min(1).max(1_100),
+    text: z.string().min(1).max(10_000),
     sourceRefs: z.array(sourceRef).min(1).max(16),
     requestQuotes: z.array(claim.shape.requestQuotes.element).max(1),
+    requirements: z.array(z.strictObject({
+      requirement: z.string().min(1).max(500),
+      requestQuote: claim.shape.requestQuotes.element,
+    })).max(16),
   });
   const schema = operation === "api_adapter" ? z.union([
     base.extend({ kind: unboundApiCheckKind }),
     base.extend({
-      kind: operationLimitCheckKind, text: z.string().min(1).max(1_100),
+      kind: operationLimitCheckKind,
       requestQuotes: z.array(claim.shape.requestQuotes.element).length(1),
     }),
   ]) : operation === "data_mapping" ? z.union([
     base.extend({ kind: unboundMappingCheckKind }),
     base.extend({
-      kind: completionFeasibilityCheckKind, text: z.string().min(1).max(1_100),
+      kind: completionFeasibilityCheckKind,
       requestQuotes: z.array(claim.shape.requestQuotes.element).length(1),
     }),
   ]) : base;
   return schema.superRefine((check, context) => {
-    if (renderOperationCheck(operation, check.kind, check.requestQuotes) !== check.text) {
-      context.addIssue({ code: "custom", path: ["text"], message: "Rendered check text does not match its operation and kind." });
+    try {
+      if (renderOperationCheck(operation, check.kind, check.requestQuotes, check.requirements) === check.text) return;
+    } catch {
+      // Invalid owned requirements are schema failures, not parser exceptions.
     }
+    context.addIssue({ code: "custom", path: ["text"], message: "Rendered check text does not match its operation, kind and owned requirements." });
   });
 }
 function canonicalObligationFor<Operation extends OperationKind>(operation: Operation) {
@@ -650,6 +727,7 @@ export const artifactReviewsSchema = z.array(z.strictObject({
 });
 export const assessmentReviewSchema = z.strictObject({
   requestConstraints: requestConstraintsSchema,
+  requestRoles: requestRolesSchema.optional(),
   missingEvidenceReview: missingEvidenceReviewSchema,
   artifactReviews: z.array(z.strictObject({
     caseId: id, artifactId: id, disposition: z.enum(["reuse", "adapt", "verify"]).nullable(), ...reviewFields,
@@ -680,8 +758,10 @@ export function reviewSchema(targets: ReviewTargets, request: string) {
     const entries = targets.selections.map((item) => ({ item, key: `${item.caseId}/${item.artifactId}/${item.versionId}` }));
     return z.strictObject({
       constraintQuotes: z.strictObject(Object.fromEntries(entries.map(({ key }) => [key, z.array(requestQuoteIdentity(request)).max(64).transform((quotes) => completeRequestQuotes(request, quotes))]))),
+      requestRoles: requestRolesFor(request),
       claimVerdicts,
-    }).transform(({ constraintQuotes, claimVerdicts }) => ({
+    }).transform(({ constraintQuotes, claimVerdicts, requestRoles }): z.input<typeof briefSupportReviewSchema> => ({
+      requestRoles,
       constraintReviews: entries.map(({ item, key }) => ({
         caseId: item.caseId, artifactId: item.artifactId, versionId: item.versionId, requestQuotes: constraintQuotes[key],
       })),
@@ -734,8 +814,9 @@ export function reviewSchema(targets: ReviewTargets, request: string) {
       z.strictObject({ ...fields, verdict: z.enum(["unsupported", "uncertain"]), reasons: z.array(independentReason).min(1).max(8) }),
     ])];
   })));
+  const requestRoleReview = assessmentRequestRolesFor(request);
   return z.strictObject({
-    requestConstraints: requestInventoryFor(request),
+    requestRoles: requestRoleReview,
     claimJudgments,
     decisions,
     missingEvidenceReview: judgment,
@@ -747,8 +828,8 @@ export function reviewSchema(targets: ReviewTargets, request: string) {
         }
       }
     }
-  }).transform(({ decisions, claimJudgments, missingEvidenceReview, ...review }): z.input<typeof assessmentReviewSchema> => ({
-    ...review,
+  }).transform(({ decisions, claimJudgments, missingEvidenceReview, requestRoles }): z.input<typeof assessmentReviewSchema> => ({
+    ...requestRoles,
     missingEvidenceReview: { ...missingEvidenceReview, claimIds: targets.missingEvidenceClaimIds ?? [] },
     artifactReviews: entries.map(({ item, key }) => {
       const claimFindings = Object.values(item.claimIds).flat().map((claimId) => ({ claimId, ...claimJudgments[claimId] }));
@@ -778,13 +859,14 @@ type ArtifactWork = {
   verificationClaimIds: string[];
   decision: ArtifactDecision;
 };
-export type AssessmentDraft = Omit<AssessmentOutput, "cases" | "leads" | "contrasts" | "claims" | "missingEvidenceRequests"> & {
+export type AssessmentDraft = Omit<AssessmentOutput, "cases" | "leads" | "contrasts" | "claims" | "missingEvidenceRequests" | "assessmentGoals"> & {
   cases: (Omit<AssessmentOutput["cases"][number], "artifactWork"> & { claimIds: string[]; outcomeClaimIds: string[]; artifactWork: ArtifactWork[] })[];
   claims: z.infer<typeof claim>[];
   leads: z.infer<typeof lead>[];
   contrasts: z.infer<typeof lead>[];
   comparisons: ComparisonRow[];
   missingEvidenceRequests: AssessmentResult["missingEvidenceRequests"];
+  assessmentGoals?: AssessmentResult["assessmentGoals"];
 };
 export type BriefDraft = z.infer<typeof briefDraftSchema>;
 export type SupportReview = z.infer<typeof supportReviewSchema>;
@@ -814,6 +896,20 @@ export function parseAssessmentDraft(value: unknown, corpus: CorpusSnapshot): As
       text: item.kind === "source_fact" ? sourceText(sourceRefs) : `The current request states: ${item.requestQuotes.map((quote) => JSON.stringify(quote)).join(" ")}`,
     };
   });
+  const assessmentGoals = output.assessmentGoals?.map((item, index) => {
+    const claimId = `assessment-goal-${index}`;
+    const sourceRefs = resolveRefs(item.sourceRefs);
+    const factIds = sourceRefs.map((ref, factIndex) => {
+      const factId = `${claimId}-fact-${factIndex}`;
+      claims.push({ claimId: factId, kind: "source_fact", text: sourceText([ref]), sourceRefs: [ref], requestQuotes: [], dependsOnClaimIds: [] });
+      return factId;
+    });
+    claims.push({
+      claimId, kind: "interpretation", text: item.text, sourceRefs,
+      requestQuotes: [item.requestQuote], dependsOnClaimIds: factIds,
+    });
+    return { requestQuote: item.requestQuote, claimId };
+  });
   const missingEvidenceRequests = output.missingEvidenceRequests.map((item, index) => {
     const claimId = `missing-evidence-${index}`;
     const sourceRefs = resolveRefs(item.sourceRefs);
@@ -840,11 +936,6 @@ export function parseAssessmentDraft(value: unknown, corpus: CorpusSnapshot): As
     const evidenceRefs = resolveRefs(evidence.sourceRefs);
     claims.push({ ...evidence, text: sourceText(evidenceRefs), sourceRefs: evidenceRefs, claimId: evidenceClaimId, kind: "source_fact", dependsOnClaimIds: [] });
     const assessmentRefs = resolveRefs(assessment.sourceRefs);
-    const requirementClaimId = requirementQuote === null ? null : `comparison-${index}-requirement`;
-    if (requirementClaimId !== null && requirementQuote !== null) claims.push({
-      claimId: requirementClaimId, text: `The current request states: ${JSON.stringify(requirementQuote)}.`, kind: "interpretation",
-      sourceRefs: assessmentRefs, requestQuotes: [requirementQuote], dependsOnClaimIds: [],
-    });
     const assessmentClaimId = `comparison-${index}-assessment`;
     const implicationClaimId = `comparison-${index}-implication`;
     const caseIndex = output.cases.findIndex((item) => item.caseId === row.caseId);
@@ -858,10 +949,10 @@ export function parseAssessmentDraft(value: unknown, corpus: CorpusSnapshot): As
       : implication.effect === "context_only" ? "Context only; no implementation starting work is offered."
         : "Missing evidence must be obtained before a starting-work decision; no implementation starting work is offered.";
     claims.push(
-      { ...assessment, text: `Recorded evidence has relation ${row.relation} to the current ${row.dimension} requirement; unestablished applicability remains unknown.`, sourceRefs: assessmentRefs, claimId: assessmentClaimId, kind: "interpretation", dependsOnClaimIds: [...new Set([...assessment.dependsOnClaimIds, evidenceClaimId, ...(requirementClaimId === null ? [] : [requirementClaimId])])] },
+      { ...assessment, text: `Recorded evidence has relation ${row.relation} to the current ${row.dimension} requirement; unestablished applicability remains unknown.`, sourceRefs: assessmentRefs, requestQuotes: [...new Set([...assessment.requestQuotes, ...(requirementQuote === null ? [] : [requirementQuote])])], claimId: assessmentClaimId, kind: "interpretation", dependsOnClaimIds: [...new Set([...assessment.dependsOnClaimIds, evidenceClaimId])] },
       { text: implicationText, sourceRefs: resolveRefs(work.historicalEvidence), requestQuotes: work.requestQuotes, claimId: implicationClaimId, kind: implication.effect === "checked_decision" ? "recommendation" : "interpretation", dependsOnClaimIds: [assessmentClaimId, ...decisionDependencies] },
     );
-    return { ...row, artifactId: implication.artifactId, implicationEffect: implication.effect, evidenceClaimId, requirementClaimId, assessmentClaimId, implicationClaimId };
+    return { ...row, artifactId: implication.artifactId, implicationEffect: implication.effect, evidenceClaimId, requirementQuote, assessmentClaimId, implicationClaimId };
   });
   // Outcome facts and the classification are separate review targets.
   const outcomeClaimIdsByCase = new Map<string, string[]>();
@@ -904,12 +995,22 @@ export function parseAssessmentDraft(value: unknown, corpus: CorpusSnapshot): As
         if (index >= count) throw new z.ZodError([{ code: "custom", path: ["obligations", category], message: "An obligation references a missing condition slot." }]);
         return `artifact-${caseIndex}-${workIndex}-${category}-${index}`;
       });
-      const decisionChecks = work.operation === null ? [] : work.checks.map((check) => ({
-        kind: check.kind,
-        text: renderOperationCheck(work.operation, check.kind, check.requestQuotes),
-        sourceRefs: resolveRefs(check.sourceRefs),
-        requestQuotes: check.requestQuotes,
-      }));
+      const operation = work.operation;
+      const decisionChecks = operation === null ? [] : work.checks.map((check, index) => {
+        const requirements: OperationCheckRequirement[] = [];
+        for (const obligation of work.obligations) {
+          if (obligation.checkIndexes.some((slot) => Number(slot) === index)) {
+            requirements.push({ requirement: obligation.requirement, requestQuote: obligation.requestQuote });
+          }
+        }
+        return {
+          kind: check.kind,
+          text: renderOperationCheck(operation, check.kind, check.requestQuotes, requirements),
+          sourceRefs: resolveRefs(check.sourceRefs),
+          requestQuotes: check.requestQuotes,
+          requirements,
+        };
+      });
       const decision = artifactDecision.parse({
         disposition: work.disposition,
         operation: work.operation,
@@ -953,7 +1054,7 @@ export function parseAssessmentDraft(value: unknown, corpus: CorpusSnapshot): As
       });
       const verificationClaimIds = work.operation === null ? [] : work.checks.map((check, index) => {
         const claimId = `artifact-${caseIndex}-${workIndex}-check-${index}`;
-        const text = renderOperationCheck(work.operation, check.kind, check.requestQuotes);
+        const text = decisionChecks[index].text;
         claims.push({
           claimId, text, kind: "recommendation", sourceRefs: resolveRefs(check.sourceRefs), requestQuotes: check.requestQuotes,
           dependsOnClaimIds: [dispositionClaimId, ...conditionEvidence(check.sourceRefs)],
@@ -993,7 +1094,262 @@ export function parseAssessmentDraft(value: unknown, corpus: CorpusSnapshot): As
   const originalIds = new Set(claims.map((claim) => claim.claimId));
   for (const item of cases) item.claimIds.push(...qualified.filter((claim) => !originalIds.has(claim.claimId)
     && claim.sourceRefs.some((ref) => ref.caseId === item.caseId)).map((claim) => claim.claimId));
-  return { ...output, missingEvidenceRequests, cases, leads, contrasts, comparisons, claims: qualified };
+  return { ...output, assessmentGoals, missingEvidenceRequests, cases, leads, contrasts, comparisons, claims: qualified };
+}
+
+type ProviderSchema = Record<string, unknown>;
+
+function isSchemaObject(value: unknown): value is ProviderSchema {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function localSchemaRef(schema: ProviderSchema): string | undefined {
+  if (Object.keys(schema).length !== 1 || typeof schema.$ref !== "string") return;
+  return /^#\/\$defs\/([^/]+)$/.exec(schema.$ref)?.[1];
+}
+
+function providerSchemaKey(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(providerSchemaKey).join(",")}]`;
+  if (isSchemaObject(value)) {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${providerSchemaKey(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function rewriteSchemaRefs(value: unknown, resolve: (name: string) => string): unknown {
+  if (Array.isArray(value)) return value.map((item) => rewriteSchemaRefs(item, resolve));
+  if (!isSchemaObject(value)) return value;
+  const ref = localSchemaRef(value);
+  if (ref !== undefined) return { $ref: `#/$defs/${resolve(ref)}` };
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rewriteSchemaRefs(item, resolve)]));
+}
+
+function canonicalizeProviderDefs(root: ProviderSchema): void {
+  const original = isSchemaObject(root.$defs) ? root.$defs : {};
+  const canonicalDefs: ProviderSchema = {};
+  const canonicalNames = new Map<string, string>();
+  const namesByShape = new Map<string, string>();
+  const visiting = new Set<string>();
+  const canonicalName = (name: string): string => {
+    const known = canonicalNames.get(name);
+    if (known !== undefined) return known;
+    const definition = original[name];
+    if (!isSchemaObject(definition) || visiting.has(name)) return name;
+    visiting.add(name);
+    const normalized = rewriteSchemaRefs(definition, canonicalName) as ProviderSchema;
+    visiting.delete(name);
+    const key = providerSchemaKey(normalized);
+    const duplicate = namesByShape.get(key);
+    const canonical = duplicate ?? name;
+    canonicalNames.set(name, canonical);
+    if (duplicate === undefined) {
+      namesByShape.set(key, name);
+      canonicalDefs[name] = normalized;
+    }
+    return canonical;
+  };
+  for (const name of Object.keys(original)) canonicalName(name);
+  for (const [name, definition] of Object.entries(canonicalDefs)) {
+    canonicalDefs[name] = rewriteSchemaRefs(definition, (ref) => canonicalNames.get(ref) ?? ref) as ProviderSchema;
+  }
+  for (const [key, value] of Object.entries(root)) {
+    if (key !== "$defs") root[key] = rewriteSchemaRefs(value, (ref) => canonicalNames.get(ref) ?? ref);
+  }
+  if (Object.keys(canonicalDefs).length) root.$defs = canonicalDefs;
+  else delete root.$defs;
+}
+
+function mergeSingleEnumDifference(left: unknown, right: unknown): ProviderSchema | undefined {
+  let differences = 0;
+  const mergeSchema = (a: unknown, b: unknown): ProviderSchema | undefined => {
+    if (!isSchemaObject(a) || !isSchemaObject(b)) return;
+    if (providerSchemaKey(a) === providerSchemaKey(b)) return a;
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length || aKeys.some((key) => !Object.hasOwn(b, key))) return;
+
+    if (["string", "number", "integer", "boolean", "null"].includes(String(a.type))
+      && a.type === b.type && Array.isArray(a.enum) && Array.isArray(b.enum)
+      && a.enum.every((value) => value === null || ["string", "number", "boolean"].includes(typeof value))
+      && b.enum.every((value) => value === null || ["string", "number", "boolean"].includes(typeof value))
+      && aKeys.filter((key) => key !== "enum").every((key) => providerSchemaKey(a[key]) === providerSchemaKey(b[key]))) {
+      differences++;
+      return {
+        ...a,
+        enum: [...new Map<string, unknown>([...a.enum, ...b.enum].map((value): [string, unknown] => [providerSchemaKey(value), value])).values()],
+      };
+    }
+
+    const result: ProviderSchema = {};
+    for (const key of aKeys) {
+      if (key === "properties" && isSchemaObject(a[key]) && isSchemaObject(b[key])) {
+        const leftProperties = a[key];
+        const rightProperties = b[key];
+        const propertyNames = Object.keys(leftProperties);
+        if (propertyNames.length !== Object.keys(rightProperties).length
+          || propertyNames.some((name) => !Object.hasOwn(rightProperties, name))) return;
+        const properties: ProviderSchema = {};
+        for (const name of propertyNames) {
+          const merged = mergeSchema(leftProperties[name], rightProperties[name]);
+          if (merged === undefined) return;
+          properties[name] = merged;
+        }
+        result[key] = properties;
+      } else if (providerSchemaKey(a[key]) === providerSchemaKey(b[key])) {
+        result[key] = a[key];
+      } else {
+        return;
+      }
+    }
+    return result;
+  };
+  const result = mergeSchema(left, right);
+  return differences === 1 ? result : undefined;
+}
+
+function compactProviderUnions(root: ProviderSchema): void {
+  const definitions = isSchemaObject(root.$defs) ? root.$defs : {};
+  const resolveBranch = (branch: ProviderSchema): ProviderSchema => {
+    let current = branch;
+    const seen = new Set<string>();
+    for (let ref = localSchemaRef(current); ref !== undefined && !seen.has(ref); ref = localSchemaRef(current)) {
+      seen.add(ref);
+      if (!isSchemaObject(definitions[ref])) break;
+      current = definitions[ref] as ProviderSchema;
+    }
+    return current;
+  };
+  const visit = (schema: ProviderSchema): ProviderSchema => {
+    for (const [key, child] of Object.entries(schema)) {
+      if (key === "properties" && isSchemaObject(child)) {
+        for (const [name, property] of Object.entries(child)) if (isSchemaObject(property)) child[name] = visit(property);
+      } else if (key === "items" && isSchemaObject(child)) {
+        schema[key] = visit(child);
+      } else if (key === "anyOf" && Array.isArray(child)) {
+        const branches = child.map((branch) => isSchemaObject(branch) ? visit(branch) : branch);
+        // ponytail: pair scans are cubic in union arity; bucket by enum-free shape if stage schemas grow.
+        let merged = true;
+        while (merged) {
+          merged = false;
+          outer: for (let left = 0; left < branches.length; left++) {
+            for (let right = left + 1; right < branches.length; right++) {
+              const a = branches[left];
+              const b = branches[right];
+              if (!isSchemaObject(a) || !isSchemaObject(b)) continue;
+              const combined = mergeSingleEnumDifference(resolveBranch(a), resolveBranch(b));
+              if (combined === undefined) continue;
+              branches[left] = combined;
+              branches.splice(right, 1);
+              merged = true;
+              break outer;
+            }
+          }
+        }
+        if (branches.length === 1 && Object.keys(schema).length === 1) return branches[0] as ProviderSchema;
+        schema[key] = branches;
+      }
+    }
+    return schema;
+  };
+  for (const [name, definition] of Object.entries(definitions)) {
+    if (isSchemaObject(definition)) definitions[name] = visit(definition);
+  }
+  visit(root);
+}
+
+function hoistRepeatedProviderSchemas(root: ProviderSchema): void {
+  const definitions = isSchemaObject(root.$defs) ? root.$defs : {};
+  const occurrences = new Map<string, { count: number; schema: ProviderSchema; size: number }>();
+  const walk = (schema: ProviderSchema, count: boolean): void => {
+    if (count) {
+      const key = providerSchemaKey(schema);
+      const entry = occurrences.get(key);
+      if (entry) entry.count++;
+      else occurrences.set(key, { count: 1, schema, size: providerSchemaKey(schema).length });
+    }
+    if (isSchemaObject(schema.properties)) {
+      for (const child of Object.values(schema.properties)) if (isSchemaObject(child)) walk(child, true);
+    }
+    if (isSchemaObject(schema.items)) walk(schema.items, true);
+    if (Array.isArray(schema.anyOf)) {
+      for (const child of schema.anyOf) if (isSchemaObject(child)) walk(child, true);
+    }
+  };
+  walk(root, false);
+  for (const definition of Object.values(definitions)) if (isSchemaObject(definition)) walk(definition, false);
+
+  const hoisted = new Map<string, string>();
+  const covered = new Set<string>();
+  const coverChildren = (schema: ProviderSchema): void => {
+    const cover = (child: unknown) => {
+      if (!isSchemaObject(child)) return;
+      covered.add(providerSchemaKey(child));
+      coverChildren(child);
+    };
+    if (isSchemaObject(schema.properties)) for (const child of Object.values(schema.properties)) cover(child);
+    cover(schema.items);
+    if (Array.isArray(schema.anyOf)) for (const child of schema.anyOf) cover(child);
+  };
+  let next = 0;
+  const candidates = [...occurrences].sort((left, right) => right[1].size - left[1].size);
+  for (const [key, { count, schema, size }] of candidates) {
+    if (count < 2 || covered.has(key)) continue;
+    let name: string;
+    do name = `__compact_${next++}`; while (Object.hasOwn(definitions, name));
+    const refSize = providerSchemaKey({ $ref: `#/$defs/${name}` }).length;
+    const definitionKeySize = providerSchemaKey(name).length + (Object.keys(definitions).length ? 2 : 12);
+    if ((count - 1) * size <= count * refSize + definitionKeySize) continue;
+    hoisted.set(key, name);
+    coverChildren(schema);
+  }
+  if (!hoisted.size) return;
+  root.$defs = definitions;
+
+  const compact = (schema: ProviderSchema, skipKey?: string): ProviderSchema => {
+    const key = providerSchemaKey(schema);
+    const name = key === skipKey ? undefined : hoisted.get(key);
+    if (name !== undefined) return { $ref: `#/$defs/${name}` };
+    if (isSchemaObject(schema.properties)) {
+      for (const [property, child] of Object.entries(schema.properties)) {
+        if (isSchemaObject(child)) schema.properties[property] = compact(child);
+      }
+    }
+    if (isSchemaObject(schema.items)) schema.items = compact(schema.items);
+    if (Array.isArray(schema.anyOf)) schema.anyOf = schema.anyOf.map((child) => isSchemaObject(child) ? compact(child) : child);
+    return schema;
+  };
+  for (const [name, definition] of Object.entries(definitions)) {
+    if (isSchemaObject(definition)) definitions[name] = compact(definition, providerSchemaKey(definition));
+  }
+  compact(root, providerSchemaKey(root));
+  for (const [key, name] of hoisted) {
+    const schema = occurrences.get(key)!.schema;
+    definitions[name] = compact(schema, key);
+  }
+}
+
+function pruneUnusedProviderDefs(root: ProviderSchema): void {
+  const definitions = isSchemaObject(root.$defs) ? root.$defs : {};
+  const used = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child);
+    } else if (isSchemaObject(value)) {
+      const ref = localSchemaRef(value);
+      if (ref !== undefined) {
+        if (!used.has(ref) && isSchemaObject(definitions[ref])) {
+          used.add(ref);
+          visit(definitions[ref]);
+        }
+      } else {
+        for (const [key, child] of Object.entries(value)) if (key !== "$defs") visit(child);
+      }
+    }
+  };
+  for (const [key, value] of Object.entries(root)) if (key !== "$defs") visit(value);
+  const retained = Object.fromEntries(Object.entries(definitions).filter(([name]) => used.has(name)));
+  if (Object.keys(retained).length) root.$defs = retained;
+  else delete root.$defs;
 }
 
 export function openRouterSchema(name: string, schema: z.ZodType): {
@@ -1013,5 +1369,11 @@ export function openRouterSchema(name: string, schema: z.ZodType): {
     },
   }) as Record<string, unknown>;
   delete generated.$schema;
+  canonicalizeProviderDefs(generated);
+  compactProviderUnions(generated);
+  canonicalizeProviderDefs(generated);
+  hoistRepeatedProviderSchemas(generated);
+  canonicalizeProviderDefs(generated);
+  pruneUnusedProviderDefs(generated);
   return { type: "json_schema", json_schema: { name, strict: true, schema: generated } };
 }

@@ -233,6 +233,7 @@ function setRepairableDraft(error: ModelCallError, stage: ModelStage, usage: Mod
 
 export async function callModel(env: Env, stage: ModelStage, prompt: StagePrompt, sessionId?: string): Promise<ModelReply> {
   const config = modelConfig(env);
+  const openRouterRoute = config.model === "anthropic/claude-haiku-5.5" ? "anthropic" : "openai";
   if (!config.apiKey) throw new ModelCallError("MODEL_CREDENTIAL_UNAVAILABLE", null, false);
   if (config.provider === "opencode-go" && (!sessionId || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId))) {
     throw new ModelCallError("MODEL_SESSION_INVALID", null, false);
@@ -269,8 +270,11 @@ export async function callModel(env: Env, stage: ModelStage, prompt: StagePrompt
       max_tokens: 16_384,
       response_format: format,
       ...(config.provider === "openrouter" ? {
-        service_tier: "default",
-        provider: { only: ["openai"], order: ["openai"], allow_fallbacks: false, require_parameters: true },
+        ...(openRouterRoute === "anthropic" ? {} : { service_tier: "default" }),
+        provider: {
+          only: [openRouterRoute], order: [openRouterRoute],
+          allow_fallbacks: false, require_parameters: true,
+        },
         reasoning: { effort: "none" },
         tools: [],
         tool_choice: "none",
@@ -387,14 +391,14 @@ export async function callModel(env: Env, stage: ModelStage, prompt: StagePrompt
       try {
         decoded = JSON.parse(rawContent);
       } catch {
-        const error = new ModelCallError("MODEL_OUTPUT_INVALID_JSON", response.status, true, "output_validation");
+        const error = new ModelCallError("MODEL_OUTPUT_INVALID_JSON", response.status, !knownReportedCost(usage), "output_validation");
         setRepairableDraft(error, stage, usage, rawContent, [{ path: [], message: "The draft is not valid JSON." }]);
         throw error;
       }
     }
     const parsed = schema.safeParse(decoded);
     if (!parsed.success) {
-      const error = new ModelCallError("MODEL_OUTPUT_SCHEMA_INVALID", response.status, true, "output_validation");
+      const error = new ModelCallError("MODEL_OUTPUT_SCHEMA_INVALID", response.status, !knownReportedCost(usage), "output_validation");
       setRepairableDraft(error, stage, usage, decoded, sanitizedIssues(parsed.error));
       throw error;
     }

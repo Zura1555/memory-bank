@@ -1,4 +1,4 @@
-import type { AssessmentResult, Claim } from "../shared/protocol.ts";
+import type { AssessmentResult, Claim, RequestConstraintDisagreement, RequestConstraints, RequestRole } from "../shared/protocol.ts";
 
 export interface RequestSpan {
   spanId: string;
@@ -8,6 +8,60 @@ export interface RequestSpan {
   text: string;
   coverageIds: string[];
 }
+const constraintDimensions = ["product_version", "environment", "scale", "identity_access", "recovery_operations"] as const;
+
+function sameQuotes(left: string[], right: string[]): boolean {
+  for (const quote of left) if (!right.includes(quote)) return false;
+  for (const quote of right) if (!left.includes(quote)) return false;
+  return true;
+}
+
+export function compareRequestConstraints(draft: RequestConstraints, review: RequestConstraints): {
+  disagreements: RequestConstraintDisagreement[];
+  coverageAgrees: boolean;
+  missingReviewedQuotes: ReadonlySet<string> | null;
+} {
+  const disagreements: RequestConstraintDisagreement[] = [];
+  for (const dimension of constraintDimensions) {
+    const draftQuotes = draft[dimension];
+    const reviewQuotes = review[dimension];
+    if (!sameQuotes(draftQuotes, reviewQuotes)) disagreements.push({ dimension, draftQuotes, reviewQuotes });
+  }
+  if (disagreements.length === 0) return { disagreements, coverageAgrees: true, missingReviewedQuotes: null };
+  const draftCoverage = new Set<string>();
+  const reviewCoverage = new Set<string>();
+  for (const dimension of constraintDimensions) {
+    for (const quote of draft[dimension]) draftCoverage.add(quote);
+    for (const quote of review[dimension]) reviewCoverage.add(quote);
+  }
+  let missingReviewedQuotes: Set<string> | null = null;
+  for (const quote of reviewCoverage) {
+    if (!draftCoverage.has(quote)) (missingReviewedQuotes ??= new Set()).add(quote);
+  }
+  return {
+    disagreements,
+    coverageAgrees: missingReviewedQuotes === null && draftCoverage.size === reviewCoverage.size,
+    missingReviewedQuotes,
+  };
+}
+
+export function requestConstraintDraft(
+  review: RequestConstraints,
+  disagreements: RequestConstraintDisagreement[],
+): RequestConstraints | null {
+  if (disagreements.length === 0) return review;
+  const draft = { ...review };
+  const seen = new Set<keyof RequestConstraints>();
+  for (const disagreement of disagreements) {
+    if (seen.has(disagreement.dimension)
+      || !sameQuotes(review[disagreement.dimension], disagreement.reviewQuotes)
+      || sameQuotes(disagreement.draftQuotes, disagreement.reviewQuotes)) return null;
+    seen.add(disagreement.dimension);
+    draft[disagreement.dimension] = disagreement.draftQuotes;
+  }
+  return draft;
+}
+
 
 // Offsets and bounds are UTF-16, like String.slice and the stored quotation limit.
 // A selected clause never certifies only the front of its owning sentence.
@@ -63,6 +117,19 @@ export function completeRequestQuotes(request: string, quotes: string[]): string
   return [...new Set(spans.filter((span) => sentences.has(span.sentenceId)).map((span) => span.text))];
 }
 
+export function completeRequestRoles(request: string, roles: RequestRole[]): boolean {
+  const spans = requestSpans(request);
+  return roles.length === spans.length && roles.every((item, index) => item.requestQuote === spans[index].text
+    && ["constraint", "assessment_goal", "mixed", "uncertain"].includes(item.role));
+}
+
+// A split sentence is goal-only only when every part was independently classified so.
+export function pureAssessmentGoalQuotes(request: string, roles: RequestRole[] | undefined): Set<string> {
+  if (!roles || !completeRequestRoles(request, roles)) return new Set();
+  const goals = new Set(roles.filter((item) => item.role === "assessment_goal").map((item) => item.requestQuote));
+  return new Set([...goals].filter((quote) => completeRequestQuotes(request, [quote]).every((part) => goals.has(part))));
+}
+
 function sameSelectedVersion(claim: Claim, selection: { caseId: string; artifactId: string; versionId: string }): boolean {
   return claim.sourceRefs.some((ref) => ref.caseId === selection.caseId && ref.artifactId === selection.artifactId && ref.versionId === selection.versionId);
 }
@@ -81,7 +148,7 @@ export function boundAssessmentQuotes(
     ...(work?.dispositionClaimId ? [work.dispositionClaimId] : []),
   ]);
   // Only claims assigned to this artifact's own work floor its brief coverage.
-  // Comparison requirement claims state whole-request dimensions for the case;
+  // Comparison requirement quotations state whole-request dimensions for the case;
   // they are not relevance judgments for this artifact, and flooring from them
   // forced one combined-brief item to carry another item's decisive quotation
   // (a support-access sign-off sentence on a connector item) even though both

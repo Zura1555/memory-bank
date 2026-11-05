@@ -240,7 +240,7 @@ function selectionFixture(role: "starting_point" | "context_only" | "not_relevan
       decision: {
         disposition: "adapt", operation: "data_mapping", historicalEvidence: sourceRefs, requestQuotes: [],
         adaptations: [{ text: adaptationClaim.text, sourceRefs, requestQuotes: [] }],
-        checks: [{ kind: "field_identity", text: checkClaim.text, sourceRefs, requestQuotes: [] }],
+        checks: [{ kind: "field_identity", text: checkClaim.text, sourceRefs, requestQuotes: [], requirements: [] }],
         obligations: [],
       },
     }],

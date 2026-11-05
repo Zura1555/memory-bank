@@ -3,7 +3,7 @@ import Ajv from "ajv";
 import test from "node:test";
 import type { ArtifactReview, ArtifactRole, AssessmentResult, Claim, RequestConstraints, Selection, SupportVerdict } from "../shared/protocol.ts";
 import { OPERATION_CHECKS, REQUIRED_OPERATION_CHECKS, renderOperationCheck, type OperationCheckKind, type OperationKind } from "../shared/operations.ts";
-import { assessmentDraftSchema, assessmentReviewSchema, briefDraftSchema, obligationClaimText, openRouterSchema, parseAssessmentDraft, reviewSchema, type AssessmentDraft, type AssessmentOutput, type BriefDraft } from "./schemas.ts";
+import { artifactReviewsSchema, assessmentDraftSchema, assessmentReviewSchema, briefDraftSchema, obligationClaimText, openRouterSchema, parseAssessmentDraft, reviewSchema, type AssessmentDraft, type AssessmentOutput, type BriefDraft } from "./schemas.ts";
 import { buildCheckedAssessment, buildCheckedBrief, GateFailure, revalidateAssessment, revalidateBrief, validateAssessmentDraft, validateBriefDraft, validateArtifactReview, validateSupportReview } from "./gates.ts";
 import { HttpFailure } from "./errors.ts";
 import { jobView, type JobRecord } from "./jobs.ts";
@@ -15,6 +15,7 @@ import { dispositionChanges } from "../ui/lineage.ts";
 import { assessmentDraftPrompt, assessmentReviewPrompt, briefDraftPrompt, briefReviewPrompt, selectedAssessment } from "./prompts.ts";
 import { callModel } from "./model.ts";
 import type { Env } from "./env.ts";
+import { assertRepairAccepted, assertRepairScope, assessmentRepairPlan } from "./repair.ts";
 
 const currentRequest = "Assess this current request.";
 const emptyRequirementReview: Parameters<typeof buildCheckedAssessment>[5] = {
@@ -187,6 +188,7 @@ function assessmentDraft(corpus: CorpusSnapshot): AssessmentDraft {
         text,
         sourceRefs,
         requestQuotes: [],
+        requirements: [],
       }));
       const checkClaimIds = checks.map((_, checkIndex) => `artifact-${suffix}-check-${checkIndex}`);
       const obligationClaimId = `artifact-${suffix}-obligation-0`;
@@ -234,6 +236,139 @@ function assessmentDraft(corpus: CorpusSnapshot): AssessmentDraft {
     claims,
   };
 }
+
+function constraintDisagreementFixture() {
+  const corpus = fixture();
+  const scope = "Named operators may access the isolated test workspace.";
+  const expiry = "Access expires after one day.";
+  const request = `${scope} ${expiry}`;
+  const labels = assessmentPassageIds(corpus);
+  const sourceRefs = [labels.get("p-request-v1")!];
+  const output: AssessmentOutput = {
+    requestConstraints: { ...emptyRequirementReview.constraints, environment: [scope], identity_access: [scope, expiry], recovery_operations: [expiry] },
+    missingEvidenceRequests: [], clarifyingClaimIds: [], contrasts: [],
+    cases: corpus.manifest.cases.map((item) => ({
+      caseId: item.caseId, outcome: "unknown",
+      artifactWork: item.artifacts.map((artifact) => proposal(
+        artifact.artifactId, [labels.get(artifact.versions[0].passages[0].passageId)!], "adapt", [scope, expiry], "access_provisioning",
+      )),
+    })),
+    claims: [{ claimId: "recorded", caseId: "case-1", kind: "source_fact", outcomeEvidence: false, sourceRefs, requestQuotes: [], dependsOnClaimIds: [] }],
+    leads: [{
+      caseId: "case-1", state: "conditional", reasonClaimIds: ["recorded"],
+      comparisons: [{
+        dimension: "environment", requirementQuote: scope, relation: "match",
+        evidence: { sourceRefs, requestQuotes: [] },
+        assessment: { sourceRefs, requestQuotes: [scope], dependsOnClaimIds: [] },
+        implication: { artifactId: "request", effect: "checked_decision" },
+      }],
+    }],
+  };
+  const draft = parseAssessmentDraft(output, corpus);
+  const review = assessmentReviewSchema.parse({
+    requestConstraints: { ...draft.requestConstraints, environment: [expiry] },
+    missingEvidenceReview: emptyRequirementReview.missingEvidenceReview,
+    artifactReviews: rawReviews(draft),
+    claimReviews: draft.claims.map((claim) => ({ claimId: claim.claimId, verdict: "supported" })),
+  });
+  const verdicts = validateSupportReview(draft.claims, review);
+  const roles = validateArtifactReview(draft, review);
+  return { corpus, request, scope, expiry, draft, review, verdicts, roles };
+}
+
+test("category disagreements with equal coverage withhold disputed comparisons and survive reread", () => {
+  const { corpus, request, scope, expiry, draft, review, verdicts, roles } = constraintDisagreementFixture();
+  const checked = buildCheckedAssessment(draft, verdicts, validateAssessmentDraft(draft, request, corpus), corpus, roles,
+    { request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview });
+  assert.deepEqual(checked.comparisons, []);
+  assert.ok(!checked.claims.some((claim) => claim.claimId === "comparison-0-assessment" || claim.claimId === "comparison-0-implication"));
+  assert.ok(checked.claims.some((claim) => claim.claimId === "recorded"));
+  assert.equal(checked.cases[0].artifactWork[0].disposition, "adapt");
+  assert.deepEqual(checked.requestConstraintDisagreements, [{ dimension: "environment", draftQuotes: [scope], reviewQuotes: [expiry] }]);
+  const reopened = revalidateAssessment(JSON.parse(JSON.stringify(checked)), request, corpus);
+  assert.deepEqual(reopened.requestConstraintDisagreements, checked.requestConstraintDisagreements);
+  assert.deepEqual(reopened.comparisons, []);
+  const selected = [{ caseId: "case-1", artifactId: "request", versionId: "request-v1", passageIds: ["p-request-v1"] }];
+  assert.deepEqual(validateSelections(selected, reopened, corpus), selected);
+  const corrupted = structuredClone(checked);
+  corrupted.requestConstraintDisagreements![0].reviewQuotes = [scope];
+  assert.throws(() => revalidateAssessment(corrupted, request, corpus), EvidenceUnavailable);
+});
+
+test("missing request coverage withholds implementation work without erasing checked history", () => {
+  const { corpus, request, scope, draft, review, verdicts, roles } = constraintDisagreementFixture();
+  draft.requestConstraints = { ...emptyRequirementReview.constraints, environment: [scope], identity_access: [scope] };
+  const checked = buildCheckedAssessment(draft, verdicts, validateAssessmentDraft(draft, request, corpus), corpus, roles,
+    { request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview });
+  assert.equal(checked.conclusion, "cannot_be_established");
+  assert.ok(checked.cases.every((item) => item.artifactWork.every((work) => work.disposition === null)));
+  assert.ok(checked.claims.some((claim) => claim.claimId === "recorded"));
+  assert.ok(!checked.claims.some((claim) => claim.kind === "recommendation"));
+  const reopened = revalidateAssessment(JSON.parse(JSON.stringify(checked)), request, corpus);
+  assert.ok(reopened.cases.every((item) => item.artifactWork.every((work) => work.disposition === null)));
+  assert.throws(() => validateSelections([{ caseId: "case-1", artifactId: "request", versionId: "request-v1", passageIds: ["p-request-v1"] }], reopened, corpus));
+});
+
+test("reviewed assessment goals survive a bounded inventory correction without erasing operative scope", () => {
+  const f = constraintDisagreementFixture();
+  const goalQuote = "Find useful prior access work and identify unverified lifecycle or audit controls.";
+  const request = `${f.request} ${goalQuote}`;
+  const goalSpan = requestSpans(request).at(-1)!;
+  const fact = f.draft.claims.find((claim) => claim.claimId === "recorded")!;
+  const goal: Claim = {
+    claimId: "assessment-goal-0", kind: "interpretation",
+    text: "The recorded access procedure is starting material; lifecycle removal and access-log evidence remain unverified.",
+    sourceRefs: fact.sourceRefs, requestQuotes: [goalQuote], dependsOnClaimIds: [fact.claimId],
+  };
+  f.draft.claims.push(goal);
+  f.draft.assessmentGoals = [{ requestQuote: goalQuote, claimId: goal.claimId }];
+  f.draft.requestConstraints.recovery_operations.push(goalQuote);
+  // Keep the independently supplied inventory separate from the producer.
+  f.review.requestConstraints = { ...f.review.requestConstraints, recovery_operations: [f.expiry] };
+  f.review.requestRoles = requestSpans(request).map((span) => ({
+    requestQuote: span.text, role: span.text === goalQuote ? "assessment_goal" : "constraint",
+  }));
+  const dispositionIds = new Set(f.draft.cases.flatMap((item) => item.artifactWork.map((work) => work.dispositionClaimId)));
+  f.review.claimReviews = f.review.claimReviews.filter((item) => !dispositionIds.has(item.claimId));
+  f.review.claimReviews.push({ claimId: goal.claimId, verdict: "supported" });
+  f.verdicts.set(goal.claimId, "supported");
+  const build = () => buildCheckedAssessment(f.draft, f.verdicts,
+    validateAssessmentDraft(f.draft, request, f.corpus), f.corpus, f.roles, {
+      request, constraints: f.review.requestConstraints, missingEvidenceReview: f.review.missingEvidenceReview,
+      requestRoles: f.review.requestRoles,
+    });
+  const blocked = build();
+  assert.equal(blocked.cases[0].artifactWork[0].disposition, null);
+  assert.deepEqual(blocked.assessmentGoals, f.draft.assessmentGoals);
+  const plan = assessmentRepairPlan(request, f.corpus, f.draft, f.review, blocked)!;
+  assert.deepEqual(plan.goalReclassifications, [goalSpan.spanId]);
+  const before = { requestConstraints: { recovery_operations: [requestSpans(request)[1].spanId, goalSpan.spanId] } };
+  const after = { requestConstraints: { recovery_operations: [requestSpans(request)[1].spanId] } };
+  assertRepairScope(before, after, plan);
+  assert.throws(() => assertRepairScope(before, { requestConstraints: { recovery_operations: [] } }, plan), { code: "REPAIR_SCOPE_VIOLATION" });
+  f.draft.requestConstraints.recovery_operations = [f.expiry];
+  const repaired = build();
+  assert.equal(repaired.cases[0].artifactWork[0].disposition, "adapt");
+  assertRepairAccepted(request, plan, f.draft, f.review, repaired);
+  const reopened = revalidateAssessment(JSON.parse(JSON.stringify(repaired)), request, f.corpus);
+  assert.equal(reopened.cases[0].artifactWork[0].disposition, "adapt");
+  assert.equal(reopened.claims.find((claim) => claim.claimId === goal.claimId)?.text, goal.text);
+
+  f.review.requestRoles!.at(-1)!.role = "uncertain";
+  assert.equal(build().cases[0].artifactWork[0].disposition, null);
+  assert.throws(() => assertRepairAccepted(request, plan, f.draft, f.review, build()), { code: "REPAIR_NOT_ACCEPTED" });
+  f.review.requestRoles!.at(-1)!.role = "mixed";
+  assert.equal(build().cases[0].artifactWork[0].disposition, null, "A mixed goal cannot lose its operative coverage.");
+  f.review.requestRoles!.at(-1)!.role = "assessment_goal";
+  f.verdicts.set(goal.claimId, "uncertain");
+  assert.equal(build().cases[0].artifactWork[0].disposition, null, "An unverified answer cannot fulfill an assessment goal.");
+  f.verdicts.set(goal.claimId, "supported");
+  f.draft.assessmentGoals = [];
+  assert.equal(buildCheckedAssessment(f.draft, f.verdicts, new Set(), f.corpus, f.roles, {
+    request, constraints: f.review.requestConstraints, missingEvidenceReview: f.review.missingEvidenceReview,
+    requestRoles: f.review.requestRoles,
+  }).cases[0].artifactWork[0].disposition, null, "Dropping the goal answer is not a repair.");
+});
 
 test("brief assessment background is scoped to selected work without cutting its dependencies", () => {
   const corpus = fixture();
@@ -838,8 +973,8 @@ test("conditional adapters require independently supported current-tenant checks
       assert.throws(() => validateSelections(selection, withheld, corpus));
     }
     const wrongQuote = structuredClone(output);
-      wrongQuote.cases[0].artifactWork[0].checks.find((check) => check.kind === "client_operation_limits")!.requestQuotes = [otherQuote];
-    assert.equal(build(wrongQuote).cases[0].artifactWork[0].disposition, null);
+    wrongQuote.cases[0].artifactWork[0].checks.find((check) => check.kind === "client_operation_limits")!.requestQuotes = [otherQuote];
+    assert.throws(() => parseAssessmentDraft(wrongQuote, corpus), "An owned atom cannot be rendered under another provenance span.");
     const missingRefDraft = parseAssessmentDraft(output, corpus);
     limitClaim(missingRefDraft).sourceRefs = [];
     assert.throws(() => buildDraft(missingRefDraft));
@@ -970,6 +1105,111 @@ test("mapping reconciliation keeps proposed scope and timing visible while uncer
   }
 });
 
+test("owned check atoms survive shared sentences, rendering, review and persisted validation", () => {
+  const corpus = fixture();
+  const request = "Cap jobs at 450 items, preserve adjustment_ref, and return item-level results. Production writes and claims of production recovery readiness are out of scope.";
+  const [scope, boundary] = requestSpans(request);
+  const labels = assessmentPassageIds(corpus);
+  const requirements = [
+    { requestQuote: scope.spanId, requirement: "450 items", checkKind: "client_operation_limits" },
+    { requestQuote: scope.spanId, requirement: "preserve adjustment_ref", checkKind: "result_status_duplicates" },
+    { requestQuote: scope.spanId, requirement: "item-level results", checkKind: "result_status_duplicates" },
+    { requestQuote: boundary.spanId, requirement: "Production writes", checkKind: "environment_boundary" },
+    { requestQuote: boundary.spanId, requirement: "claims of production recovery readiness are out of scope", checkKind: "environment_boundary" },
+  ];
+  const wire = {
+    assessmentGoals: { [scope.spanId]: null, [boundary.spanId]: null },
+    requestConstraints: { ...emptyRequirementReview.constraints, scale: [scope.spanId], environment: [boundary.spanId] },
+    claims: [], clarifyingClaimIds: [], missingEvidenceRequests: [],
+    cases: Object.fromEntries(corpus.manifest.cases.map((item, caseIndex) => [item.caseId, {
+      tier: "context", outcome: "unknown",
+      artifactWork: Object.fromEntries(item.artifacts.map((artifact, artifactIndex) => {
+        const refs = [labels.get(artifact.versions[0].passages[0].passageId)!];
+        return [artifact.artifactId, caseIndex === 0 && artifactIndex === 0 ? {
+          disposition: "adapt", operation: "api_adapter", historicalEvidence: refs,
+          obligations: [{ adaptation: { text: "Cap jobs at 450 items, preserve adjustment_ref, return item-level results, and forbid production writes and production readiness claims.", sourceRefs: refs }, requirements }],
+          checks: Object.fromEntries(Object.keys(OPERATION_CHECKS.api_adapter).map((kind) => [kind, refs])),
+        } : { disposition: null, operation: null, historicalEvidence: refs, obligations: [], checks: {} }];
+      })),
+    }])),
+  };
+  const normalized = assessmentDraftPrompt(request, corpus).responseSchema!.parse(wire);
+  const draft = parseAssessmentDraft(normalized, corpus);
+  const work = draft.cases[0].artifactWork[0];
+  const checkFor = (kind: OperationCheckKind) => work.decision.checks.find((check) => check.kind === kind)!;
+  const limits = checkFor("client_operation_limits");
+  const results = checkFor("result_status_duplicates");
+  const environment = checkFor("environment_boundary");
+  assert.equal(work.decision.checks.filter((check) => check.kind === "result_status_duplicates").length, 1);
+  assert.deepEqual(results.requirements.map((item) => item.requirement), ["preserve adjustment_ref", "item-level results"]);
+  assert.deepEqual(environment.requirements.map((item) => item.requirement), ["Production writes", "claims of production recovery readiness are out of scope"]);
+  const instruction = (text: string) => text.split(" Current request: ")[0];
+  assert.ok(instruction(limits.text).includes('"450 items"'));
+  assert.ok(!instruction(limits.text).includes("adjustment_ref"), "Shared-sentence provenance does not transfer another check's duty.");
+  for (const atom of [...results.requirements, ...environment.requirements]) {
+    const text = atom.requestQuote === scope.text ? results.text : environment.text;
+    assert.ok(instruction(text).includes(`"${atom.requirement}"`), "Every owned atom must be an explicit prerequisite, not only quotation metadata.");
+    assert.ok(text.endsWith(`Current request: ${atom.requestQuote}`), "Keep the complete original sentence as provenance.");
+  }
+  assert.ok(!instruction(environment.text).includes("establish production readiness"), "An environment prohibition must not become a positive readiness certification.");
+  const reviewPayload = assessmentReviewPrompt(request, corpus, draft).untrustedData as {
+    historicalContext: { operationReviewSets: { checks: { kind: string; requirements: typeof results.requirements }[] }[] };
+  };
+  assert.deepEqual(reviewPayload.historicalContext.operationReviewSets[0].checks.find((check) => check.kind === "result_status_duplicates")!.requirements, results.requirements);
+  const constraints = { ...emptyRequirementReview.constraints, scale: [scope.text], environment: [boundary.text] };
+  const build = (value: AssessmentDraft, verdict: SupportVerdict = "supported") => {
+    const ids = value.cases[0].artifactWork[0].verificationClaimIds;
+    const verdicts = new Map(value.claims.map((claim) => [claim.claimId, ids.includes(claim.claimId) ? verdict : "supported" as SupportVerdict]));
+    return buildCheckedAssessment(value, verdicts, validateAssessmentDraft(value, request, corpus), corpus,
+      syncArtifactFindings(value, artifactRoles(value), verdicts), {
+        ...emptyRequirementReview, request, constraints,
+        requestRoles: requestSpans(request).map(({ text }) => ({ requestQuote: text, role: "constraint" as const })),
+      });
+  };
+  const checked = build(draft);
+  assert.equal(checked.cases[0].artifactWork[0].disposition, "adapt");
+  assert.deepEqual(revalidateAssessment(checked, request, corpus), checked);
+  for (const verdict of ["unsupported", "uncertain"] as const) {
+    assert.equal(build(draft, verdict).cases[0].artifactWork[0].disposition, null, "Explicit atoms do not bypass independent semantic review.");
+  }
+  const omitted = structuredClone(draft);
+  const omittedWork = omitted.cases[0].artifactWork[0];
+  const index = omittedWork.decision.checks.findIndex((check) => check.kind === "result_status_duplicates");
+  const check = omittedWork.decision.checks[index];
+  check.requirements.pop();
+  check.text = renderOperationCheck("api_adapter", check.kind, check.requestQuotes, check.requirements);
+  omitted.claims.find((claim) => claim.claimId === omittedWork.verificationClaimIds[index])!.text = check.text;
+  assert.equal(build(omitted).cases[0].artifactWork[0].disposition, null, "Even mutually consistent text and check metadata cannot omit a declared owned atom.");
+  const persisted = structuredClone(checked);
+  const persistedCheck = persisted.artifactReviews[0].decision.checks.find((check) => check.kind === "result_status_duplicates")!;
+  persistedCheck.requirements.pop();
+  persistedCheck.text = renderOperationCheck("api_adapter", persistedCheck.kind, persistedCheck.requestQuotes, persistedCheck.requirements);
+  const persistedId = persisted.cases[0].artifactWork[0].verificationClaimIds[index];
+  persisted.claims.find((claim) => claim.claimId === persistedId)!.text = persistedCheck.text;
+  assert.equal(revalidateAssessment(persisted, request, corpus).cases[0].artifactWork[0].disposition, null);
+  const missingRequirements = structuredClone(checked);
+  const missingCheck: Partial<typeof environment> = missingRequirements.artifactReviews[0].decision.checks[0];
+  delete missingCheck.requirements;
+  assert.throws(() => revalidateAssessment(missingRequirements, request, corpus), EvidenceUnavailable, "Persisted checks need canonical owned requirements; no legacy fallback.");
+
+  // Exercise the declared size ceiling, not the semantic validity of overlapping atoms.
+  const capacityRequest = `Limit submissions to ${"x".repeat(470)} records.`;
+  const [capacitySpan] = requestSpans(capacityRequest);
+  const capacityWire = structuredClone(wire);
+  capacityWire.assessmentGoals = { [capacitySpan.spanId]: null };
+  capacityWire.requestConstraints = { ...emptyRequirementReview.constraints, scale: [capacitySpan.spanId] };
+  const capacityWork = capacityWire.cases["case-1"].artifactWork.request;
+  capacityWork.obligations[0].requirements = Array.from({ length: 16 }, (_, index) => ({
+    requestQuote: capacitySpan.spanId, requirement: capacityRequest.slice(0, capacityRequest.length - index), checkKind: "client_operation_limits",
+  }));
+  const capacityDraft = parseAssessmentDraft(assessmentDraftPrompt(capacityRequest, corpus).responseSchema!.parse(capacityWire), corpus);
+  const capacityCheck = capacityDraft.cases[0].artifactWork[0].decision.checks.find((check) => check.kind === "client_operation_limits")!;
+  assert.equal(capacityCheck.requirements.length, 16);
+  assert.ok(capacityCheck.text.length > 4_000 && capacityCheck.text.length <= 10_000);
+  assert.ok(capacityCheck.text.endsWith(`Current request: ${capacityRequest}`));
+  artifactReviewsSchema.parse([...artifactRoles(capacityDraft).values()]);
+});
+
 test("historical limits and windows remain history while adaptation and omission verdicts control selection", () => {
   for (const [limit, days] of [[320, 3], [680, 7]]) {
     const corpus = fixture();
@@ -985,28 +1225,29 @@ test("historical limits and windows remain history while adaptation and omission
     }
     const labels = assessmentPassageIds(corpus);
     const output: AssessmentOutput = {
-        missingEvidenceRequests: [],
-        requestConstraints: constraints, claims: [], clarifyingClaimIds: [], contrasts: [],
-        leads: [{ caseId: "case-1", state: "conditional", reasonClaimIds: ["lead-reason"], comparisons: [] }],
-        cases: corpus.manifest.cases.map((item, caseIndex) => ({
-          caseId: item.caseId, outcome: "unknown",
-          artifactWork: item.artifacts.map((artifact, index) => {
-            const operation = index === 0 ? "api_adapter" : "recovery_handover";
-            const quote = index === 0 ? apiQuote : handoverQuote;
-            const work = proposal(artifact.artifactId, [labels.get(artifact.versions[0].passages[0].passageId)!],
-              caseIndex === 0 ? "adapt" : null, caseIndex === 0 ? [quote] : [], operation);
-            if (work.disposition === "adapt") {
-              work.adaptations[0].text = index === 0
-                ? `Narrow submission batches to at most ${limit} items per job.`
-                : `Replace the deployment-triggered window with escalation for only ${days} business days after signed acceptance.`;
-              work.checks = Object.keys(OPERATION_CHECKS[operation]).map((kind) => ({
-                kind: kind as OperationCheckKind, sourceRefs: work.historicalEvidence, requestQuotes: [quote],
-              }));
-            }
-            return work;
-          }),
-        })),
-      }
+      assessmentGoals: [],
+      missingEvidenceRequests: [],
+      requestConstraints: constraints, claims: [], clarifyingClaimIds: [], contrasts: [],
+      leads: [{ caseId: "case-1", state: "conditional", reasonClaimIds: ["lead-reason"], comparisons: [] }],
+      cases: corpus.manifest.cases.map((item, caseIndex) => ({
+        caseId: item.caseId, outcome: "unknown",
+        artifactWork: item.artifacts.map((artifact, index) => {
+          const operation = index === 0 ? "api_adapter" : "recovery_handover";
+          const quote = index === 0 ? apiQuote : handoverQuote;
+          const work = proposal(artifact.artifactId, [labels.get(artifact.versions[0].passages[0].passageId)!],
+            caseIndex === 0 ? "adapt" : null, caseIndex === 0 ? [quote] : [], operation);
+          if (work.disposition === "adapt") {
+            work.adaptations[0].text = index === 0
+              ? `Narrow submission batches to at most ${limit} items per job.`
+              : `Replace the deployment-triggered window with escalation for only ${days} business days after signed acceptance.`;
+            work.checks = Object.keys(OPERATION_CHECKS[operation]).map((kind) => ({
+              kind: kind as OperationCheckKind, sourceRefs: work.historicalEvidence, requestQuotes: [quote],
+            }));
+          }
+          return work;
+        }),
+      })),
+    };
     output.claims.push({ claimId: "lead-reason", caseId: "case-1", kind: "source_fact", outcomeEvidence: false,
       sourceRefs: [labels.get("p-request-v1")!], requestQuotes: [], dependsOnClaimIds: [] });
     const selections = corpus.manifest.cases[0].artifacts.map((artifact) => ({
@@ -1022,7 +1263,6 @@ test("historical limits and windows remain history while adaptation and omission
         ? rejectedWork?.claimIds.find((id) => id.includes("-adapt-"))
         : undefined;
       const wire = {
-        requestConstraints: { product_version: [], environment: [], scale: [requestSpanId(request, apiQuote)], identity_access: [], recovery_operations: [requestSpanId(request, handoverQuote)] },
         missingEvidenceReview: { verdict: "supported", reason: null },
         decisions: Object.fromEntries(targets.artifacts!.map((item) => {
           const reject = rejected?.target === "disposition" && item.caseId === "case-1" && item.artifactId === rejectedWork?.artifactId;
@@ -1038,6 +1278,11 @@ test("historical limits and windows remain history while adaptation and omission
             }] : [],
           }];
         })),
+        requestRoles: Object.fromEntries(requestSpans(request).map((span) => [span.spanId, {
+          role: "constraint",
+          dimensions: (Object.keys(constraints) as (keyof RequestConstraints)[])
+            .filter((dimension) => constraints[dimension].some((quote) => requestSpanId(request, quote) === span.spanId)),
+        }])),
         claimJudgments: Object.fromEntries(targets.claimIds.map((id) => {
           const claim = draft.claims.find((item) => item.claimId === id)!;
           const reject = rejected?.target === "adaptation" && id === rejectedClaim;
@@ -1053,7 +1298,7 @@ test("historical limits and windows remain history while adaptation and omission
         })),
       };
       const review = assessmentReviewSchema.parse(reviewSchema(targets, request).parse(wire));
-      return buildCheckedAssessment(draft, validateSupportReview(draft.claims.filter((claim) => targets.claimIds.includes(claim.claimId)), review), validateAssessmentDraft(draft, request, corpus), corpus, validateArtifactReview(draft, review), { ...emptyRequirementReview, request, constraints: review.requestConstraints });
+      return buildCheckedAssessment(draft, validateSupportReview(draft.claims.filter((claim) => targets.claimIds.includes(claim.claimId)), review), validateAssessmentDraft(draft, request, corpus), corpus, validateArtifactReview(draft, review), { ...emptyRequirementReview, request, constraints: review.requestConstraints, requestRoles: review.requestRoles });
     };
     const checked = build(output);
     assert.deepEqual(validateSelections(selections, revalidateAssessment(checked, request, corpus), corpus), selections);
@@ -1329,6 +1574,43 @@ test("comparisons preserve unknown and mismatch and withhold rejected dependenci
     { relation: "unknown", artifactId: "handover", implicationEffect: "context_only" },
   ]);
   assert.deepEqual(checked.nextActions, [{ caseId: "case-1", artifactId: "request", claimId: actionClaimId }]);
+  assert.equal(checked.comparisons[0].requirementQuote, environmentRequirement);
+  assert.ok(!draft.claims.some((claim) => claim.claimId === "comparison-0-requirement"), "Request provenance is not a historical interpretation claim.");
+  const relationClaim = draft.claims.find((claim) => claim.claimId === draft.comparisons[0].assessmentClaimId)!;
+  assert.deepEqual(relationClaim.requestQuotes, [environmentRequirement]);
+  assert.deepEqual(relationClaim.dependsOnClaimIds, [draft.comparisons[0].evidenceClaimId]);
+  const reviewPrompt = assessmentReviewPrompt(request, corpus, draft);
+  assert.ok(reviewPrompt.reviewTargets!.claimIds.includes(relationClaim.claimId), "Relation semantics still receive independent review.");
+  assert.ok(!reviewPrompt.reviewTargets!.claimIds.includes("comparison-0-requirement"));
+  assert.ok("historicalContext" in reviewPrompt.untrustedData);
+  const reviewContext = reviewPrompt.untrustedData.historicalContext;
+  assert.ok(reviewContext && typeof reviewContext === "object" && "completeAssessmentDraft" in reviewContext);
+  const reviewDocument = reviewContext.completeAssessmentDraft;
+  assert.ok(reviewDocument && typeof reviewDocument === "object" && "comparisons" in reviewDocument);
+  assert.deepEqual(reviewDocument.comparisons, draft.comparisons, "Independent review receives exact row quotations, not historical-source authority.");
+  const scoped = selectedAssessment(checked, [{ caseId: "case-1", artifactId: "request", versionId: "request-v1", passageIds: ["p-request-v1"] }]);
+  assert.equal(scoped.comparisons[0].requirementQuote, environmentRequirement);
+  assert.ok(scoped.claims.some((claim) => claim.claimId === relationClaim.claimId));
+  for (const badQuote of ["Production environment", "A fabricated current requirement."]) {
+    const bad = structuredClone(draft);
+    bad.comparisons[0].requirementQuote = badQuote;
+    bad.claims.find((claim) => claim.claimId === relationClaim.claimId)!.requestQuotes = [badQuote];
+    assert.throws(() => validateAssessmentDraft(bad, request, corpus),
+      (error: unknown) => error instanceof GateFailure && error.code === "INVALID_COMPARISON_CLAIMS");
+    const rejected = buildCheckedAssessment(bad, verdicts, new Set(), corpus, artifactRoles(bad), requirementReview);
+    assert.deepEqual(rejected.comparisons.map((row) => row.dimension), ["scale"]);
+  }
+  const wrongDimension = structuredClone(draft);
+  wrongDimension.comparisons[0].requirementQuote = "Scale remains unstated.";
+  wrongDimension.claims.find((claim) => claim.claimId === relationClaim.claimId)!.requestQuotes = ["Scale remains unstated."];
+  assert.equal(validateAssessmentDraft(wrongDimension, request, corpus).size, 0, "The quote is an actual whole request span, not the environment requirement.");
+  const wrongDimensionReview = { ...requirementReview, constraints: { ...constraints, scale: ["Scale remains unstated."] } };
+  wrongDimension.requestConstraints.scale = ["Scale remains unstated."];
+  assert.deepEqual(buildCheckedAssessment(wrongDimension, verdicts, new Set(), corpus, artifactRoles(wrongDimension), wrongDimensionReview).comparisons, [], "A real request quote from another dimension cannot authorize a comparison.");
+  const legacy = structuredClone(checked);
+  Object.assign(legacy.comparisons[0], { requirementClaimId: "comparison-0-requirement" });
+  Reflect.deleteProperty(legacy.comparisons[0], "requirementQuote");
+  assert.throws(() => revalidateAssessment(legacy, request, corpus), EvidenceUnavailable, "Old snapshots cannot promote historical citations into current-request authority.");
   const contextOnlyRoles = artifactRoles(draft);
   contextOnlyRoles.get("case-1/request")!.role = "context_only";
   const contextOnly = buildCheckedAssessment(draft, verdicts, invalid, corpus, contextOnlyRoles, requirementReview);
@@ -1350,12 +1632,18 @@ test("comparisons preserve unknown and mismatch and withhold rejected dependenci
   draft.comparisons[1].relation = "match";
   assert.throws(() => validateAssessmentDraft(draft, request, corpus), (error: unknown) => error instanceof GateFailure && error.code === "INVALID_COMPARISON_CLAIMS");
   draft.comparisons[1].relation = "unknown";
-  const requirementClaimId = draft.comparisons[0].requirementClaimId!;
-  verdicts.set(requirementClaimId, "unsupported");
+  verdicts.set(draft.comparisons[0].assessmentClaimId, "unsupported");
   const withheld = build();
   assert.deepEqual(withheld.comparisons.map((row) => row.dimension), ["scale"]);
   assert.deepEqual(withheld.nextActions, []);
   assert.ok(!withheld.claims.some((claim) => claim.claimId === draft.comparisons[0].implicationClaimId));
+  verdicts.set(draft.comparisons[0].assessmentClaimId, "supported");
+  verdicts.set(draft.comparisons[0].evidenceClaimId, "unsupported");
+  assert.deepEqual(build().comparisons.map((row) => row.dimension), ["scale"], "Historical evidence rejection still withholds its dependent comparison.");
+  verdicts.set(draft.comparisons[0].evidenceClaimId, "supported");
+  verdicts.set(draft.comparisons[0].implicationClaimId, "unsupported");
+  assert.deepEqual(build().comparisons.map((row) => row.dimension), ["scale"], "Implication review remains independent.");
+  verdicts.set(draft.comparisons[0].implicationClaimId, "supported");
   const unknownDependency = structuredClone(output);
   unknownDependency.leads[0].comparisons[0].assessment.dependsOnClaimIds.push("missing");
   const unknownDraft = parseAssessmentDraft(unknownDependency, corpus);
@@ -1380,7 +1668,7 @@ test("next actions are bounded checked request-specific checks, not slot filling
     const operationCheck = work.decision.checks[checkIndex]!;
     check.requestQuotes = [currentRequest];
     operationCheck.requestQuotes = [currentRequest];
-    check.text = renderOperationCheck(work.decision.operation!, operationCheck.kind, [currentRequest]);
+    check.text = renderOperationCheck(work.decision.operation!, operationCheck.kind, [currentRequest], operationCheck.requirements);
     operationCheck.text = check.text;
   }
   const checkIds = new Set(draft.cases.flatMap((item) => item.artifactWork.flatMap((work) => work.verificationClaimIds)));
@@ -1437,7 +1725,9 @@ test("assessment passage labels never rebind after source availability changes",
 test("the independent review rejects aggregate labels and inventories every claim finding", () => {
   const schema = reviewSchema({ claimIds: ["checked-claim"], artifacts: [] }, currentRequest);
   const response = {
-    requestConstraints: emptyRequirementReview.constraints,
+    requestRoles: Object.fromEntries(requestSpans(currentRequest).map((span) => [span.spanId, {
+      role: "uncertain", dimensions: [],
+    }])),
     missingEvidenceReview: { verdict: "supported", reason: null },
     claimJudgments: { "checked-claim": { verdict: "supported", reason: null } },
     decisions: {},
@@ -1450,6 +1740,7 @@ test("the independent review rejects aggregate labels and inventories every clai
   assert.equal(validate(validReview), true);
   assert.deepEqual(schema.parse(validReview), {
     requestConstraints: emptyRequirementReview.constraints,
+    requestRoles: requestSpans(currentRequest).map((span) => ({ requestQuote: span.text, role: "uncertain" })),
     missingEvidenceReview: emptyRequirementReview.missingEvidenceReview,
     artifactReviews: [],
     claimReviews: [{ claimId: "checked-claim", verdict: "supported" }],
@@ -1479,12 +1770,14 @@ test("decision review binds disposition while leaf findings stay claim-local", (
     sourceRefs: { e1: ref },
   }, currentRequest);
   const response: {
-    requestConstraints: RequestConstraints;
+    requestRoles: Record<string, { role: "uncertain"; dimensions: [] }>;
     missingEvidenceReview: { verdict: "supported"; reason: null };
     claimJudgments: Record<string, { verdict: SupportVerdict; reason: null | { explanation: string; sourceRefs: string[]; requestQuotes: string[] } }>;
     decisions: Record<string, { disposition: string; role: string; verdict: SupportVerdict; reasons: Record<string, unknown>[] }>;
   } = {
-    requestConstraints: emptyRequirementReview.constraints,
+    requestRoles: Object.fromEntries(requestSpans(currentRequest).map((span) => [span.spanId, {
+      role: "uncertain" as const, dimensions: [] as const,
+    }])),
     missingEvidenceReview: { verdict: "supported", reason: null },
     claimJudgments: Object.fromEntries(claimIds.map((id) => [id, { verdict: "supported", reason: null }])),
     decisions: { "case-1/request": { disposition: "adapt", role: "starting_point", verdict: "supported", reasons: [] } },
@@ -1585,7 +1878,8 @@ test("independent request constraints block false absence even when every claim 
     assert.deepEqual(revalidateAssessment(checked, request, corpus).comparisons, checked.comparisons);
     if (scenario.requirementQuote) {
       const row = checked.comparisons[0];
-      assert.deepEqual(checked.claims.find((claim) => claim.claimId === row.requirementClaimId)?.requestQuotes, [request]);
+      assert.equal(row.requirementQuote, request);
+      assert.deepEqual(checked.claims.find((claim) => claim.claimId === row.assessmentClaimId)?.requestQuotes, [request]);
       assert.equal(row.relation, "unknown");
     }
     if (scenario.dimension === "environment" && scenario.rejected) {
@@ -1616,7 +1910,7 @@ test("implementation roles preserve conditional starting work but block context-
   const operationCheck = work.decision.checks[checkIndex]!;
   check.requestQuotes = [currentRequest];
   operationCheck.requestQuotes = [currentRequest];
-  check.text = renderOperationCheck(work.decision.operation!, operationCheck.kind, [currentRequest]);
+  check.text = renderOperationCheck(work.decision.operation!, operationCheck.kind, [currentRequest], operationCheck.requirements);
   operationCheck.text = check.text;
   const verdicts = new Map<string, SupportVerdict>(draft.claims.map((claim) => [claim.claimId, "supported"]));
   const checked = buildCheckedAssessment(draft, verdicts, validateAssessmentDraft(draft, currentRequest, corpus), corpus, roles, emptyRequirementReview);
@@ -1777,20 +2071,23 @@ test("operational acceptance conflicts block negative proof even without compari
 test("provider generation binds request inventories and each case claim to their actual sources", async () => {
   const corpus = fixture();
   const request = "Named operators need recovery evidence. New target authorization remains unconfirmed.";
+  const spans = requestSpans(request);
   const ids = assessmentPassageIds(corpus);
   const output: AssessmentOutput = {
-      missingEvidenceRequests: [],
-      requestConstraints: { ...emptyRequirementReview.constraints },
-      leads: [], contrasts: [], clarifyingClaimIds: [],
-      cases: corpus.manifest.cases.map((item) => ({
-        caseId: item.caseId, outcome: "unknown",
-        artifactWork: item.artifacts.map((artifact) => (proposal(artifact.artifactId, [ids.get(artifact.versions[0].passages[0].passageId)!], null, []))),
-      })),
-      claims: [{ claimId: "source-fact", caseId: "case-1", outcomeEvidence: false, kind: "source_fact", sourceRefs: [ids.get("p-request-v1")!], requestQuotes: [], dependsOnClaimIds: [] }],
-    }
+    assessmentGoals: [],
+    missingEvidenceRequests: [],
+    requestConstraints: { ...emptyRequirementReview.constraints },
+    leads: [], contrasts: [], clarifyingClaimIds: [],
+    cases: corpus.manifest.cases.map((item) => ({
+      caseId: item.caseId, outcome: "unknown",
+      artifactWork: item.artifacts.map((artifact) => proposal(artifact.artifactId, [ids.get(artifact.versions[0].passages[0].passageId)!], null, [])),
+    })),
+    claims: [{ claimId: "source-fact", caseId: "case-1", outcomeEvidence: false, kind: "source_fact", sourceRefs: [ids.get("p-request-v1")!], requestQuotes: [], dependsOnClaimIds: [] }],
+  };
   const { leads: _, contrasts: __, ...content } = output;
   const wireOutput = {
     ...content,
+    assessmentGoals: Object.fromEntries(spans.map((span) => [span.spanId, null])),
     cases: Object.fromEntries(content.cases.map(({ caseId, outcome, artifactWork }) => [caseId, {
       outcome, tier: "context",
       artifactWork: Object.fromEntries(artifactWork.map(({ artifactId, historicalEvidence }) => [artifactId, {
@@ -1933,11 +2230,12 @@ test("provider generation binds request inventories and each case claim to their
   assert.equal(noArtifactSchema(unavailableArtifact), false, "Unavailable artifacts are not accepted into the inventory.");
 
   const longRequest = `Operators must retain each recovery event, ${"preserve every audit detail ".repeat(32)}before closure. Target authorization remains unconfirmed.`;
-  const spans = requestSpans(longRequest);
-  const sentenceSpans = spans.filter((span) => span.sentenceId === spans[0].sentenceId);
+  const longSpans = requestSpans(longRequest);
+  const sentenceSpans = longSpans.filter((span) => span.sentenceId === longSpans[0].sentenceId);
   assert.ok(sentenceSpans.length > 1, "The fixture sentence must cross multiple request spans.");
   const longPrompt = assessmentDraftPrompt(longRequest, corpus);
   const partialInventory = structuredClone(wireOutput);
+  partialInventory.assessmentGoals = Object.fromEntries(longSpans.map((span) => [span.spanId, null]));
   partialInventory.requestConstraints.recovery_operations = [sentenceSpans[0].spanId];
   const partialDraft = parseAssessmentDraft(longPrompt.responseSchema!.parse(partialInventory), corpus);
   assert.deepEqual(partialDraft.requestConstraints.recovery_operations, sentenceSpans.map((span) => span.text));
@@ -2339,7 +2637,7 @@ test("a combined conditional target binds every exact span without converting th
   assert.ok(checked.claims.filter((claim) => claim.kind === "source_fact").every((claim) => !claim.text.includes("36 active")));
   const wrongBinding = structuredClone(output);
   wrongBinding.cases[0].artifactWork[0].checks.find((check) => check.kind === "completion_feasibility" && check.requestQuotes[0] === scope)!.requestQuotes = [timing];
-  assert.equal(build(wrongBinding).cases[0].artifactWork[0].disposition, null);
+  assert.throws(() => build(wrongBinding), /OPERATION_CHECK_REQUEST_INVALID/u);
   const unquotedAdaptation = structuredClone(output);
   unquotedAdaptation.cases[0].artifactWork[0].adaptations[0].requestQuotes = [scope];
   assert.equal(build(unquotedAdaptation).cases[0].artifactWork[0].disposition, null);

@@ -93,6 +93,24 @@ async function loadFixtures(directory) {
     fixtures.set(stage, { requestFile, responseFile, request, response, output: fixtureOutput(response) });
   }
   const currentRequest = JSON.parse(fixtures.get('assessment_draft').request.messages.find((item) => item.role === 'user').content.slice(USER_PREFIX.length)).currentClientRequest;
+  const draftFixture = fixtures.get('assessment_draft');
+  const spans = JSON.parse(draftFixture.request.messages.find((item) => item.role === 'user').content.slice(USER_PREFIX.length)).requestConstraintSpans;
+  const inventory = fixtures.get('assessment_review').output.requestConstraints;
+  const operative = new Set(Object.values(inventory).flat());
+  const sourceRefs = ['elm-bulk-integration', 'ibis-verified-handover'].flatMap((caseId) =>
+    Object.values(draftFixture.output.cases[caseId].artifactWork).filter((work) => work.disposition === 'adapt').flatMap((work) => work.historicalEvidence.slice(0, 1)));
+  draftFixture.output.assessmentGoals = Object.fromEntries(spans.map(({ spanId }) => [spanId, operative.has(spanId) ? null : {
+    text: 'The cited adapter and handover records provide historical starting material, not certification of the current tenant.', sourceRefs,
+  }]));
+  const requirementQuote = draftFixture.output.requestConstraints.product_version[0];
+  const adapterSource = draftFixture.output.cases['elm-bulk-integration'].artifactWork['batch-adapter-notes'].historicalEvidence[0];
+  assert.ok(requirementQuote && adapterSource, 'COMPARISON_SYNTHETIC_INPUT_MISSING');
+  draftFixture.output.cases['elm-bulk-integration'].comparisons.push({
+    dimension: 'product_version', requirementQuote, relation: 'unknown',
+    evidence: { sourceRefs: [adapterSource], requestQuotes: [] },
+    assessment: { sourceRefs: [adapterSource], requestQuotes: [requirementQuote], dependsOnClaimIds: [] },
+    implication: { artifactId: 'batch-adapter-notes', effect: 'checked_decision' },
+  });
   for (const { request } of fixtures.values()) {
     const payload = JSON.parse(request.messages.find((item) => item.role === 'user').content.slice(USER_PREFIX.length));
     assert.equal(payload.currentClientRequest, currentRequest, 'FIXTURE_REQUEST_DRIFT');
@@ -199,7 +217,10 @@ function syntheticAssessmentReview(payload, fixtureOutput, mode) {
     reasons: [],
   }]));
   const output = {
-    requestConstraints: structuredClone(fixtureOutput.requestConstraints),
+    requestRoles: Object.fromEntries(payload.requestConstraintSpans.map(({ spanId }) => {
+      const dimensions = Object.entries(fixtureOutput.requestConstraints).filter(([, quotes]) => quotes.includes(spanId)).map(([dimension]) => dimension);
+      return [spanId, { role: dimensions.length ? 'constraint' : 'assessment_goal', dimensions }];
+    })),
     claimJudgments,
     decisions,
     missingEvidenceReview: { verdict: 'supported', reason: null },
@@ -217,7 +238,10 @@ function syntheticBriefReview(payload, baselineOutput, rejectClaimId = null) {
     return [key, baseline[key]];
   }));
   const claimVerdicts = Object.fromEntries(targets.claimIds.map((claimId) => [claimId, claimId === rejectClaimId ? 'unsupported' : 'supported']));
-  return { constraintQuotes, claimVerdicts };
+  const operative = new Set(Object.values(constraintQuotes).flat());
+  const requestRoles = Object.fromEntries(payload.requestConstraintSpans.map(({ spanId }) =>
+    [spanId, operative.has(spanId) ? 'constraint' : 'assessment_goal']));
+  return { constraintQuotes, requestRoles, claimVerdicts };
 }
 
 function firstWireBriefCarrier(output, payload) {
@@ -267,6 +291,12 @@ function makeScenario(id, options = {}) {
   return { id, options, calls: [], reviewCounts: { assessment: 0, brief: 0 }, notes: {} };
 }
 
+function repairWire(output, payload) {
+  if (!payload.repairSlots) return output;
+  return Object.fromEntries(payload.repairSlots.map(({ slotId, path }) =>
+    [slotId, path.reduce((value, key) => value[key], output)]));
+}
+
 function chooseResponse(active, stage, payload, fixtureData, responseIndex) {
   const { fixtures } = fixtureData;
   const options = active.options;
@@ -277,7 +307,10 @@ function chooseResponse(active, stage, payload, fixtureData, responseIndex) {
   }
   if (stage === 'assessment_draft') {
     const output = structuredClone(fixtures.get(stage).output);
-    if (repairing) return { kind: 'response', bytes: modelEnvelope(output, `${active.id}-${responseIndex}`, 'known') };
+    if (repairing) return { kind: 'response', bytes: modelEnvelope(repairWire(output, payload), `${active.id}-${responseIndex}`, 'known') };
+    if (options.invalidRequirement) {
+      output.cases['elm-bulk-integration'].artifactWork['batch-adapter-notes'].obligations[0].requirements[0].requirement = 'Paraphrased ... requirement';
+    }
     if (options.invalidCheckpoint) {
       output.cases['ibis-verified-handover'].artifactWork['operator-runbook'].checks.checkpoint_replay = null;
       active.notes.invalidAssessmentRaw = structuredClone(output);
@@ -312,7 +345,7 @@ function chooseResponse(active, stage, payload, fixtureData, responseIndex) {
       active.notes.scopeMutation = { key: changed.mutatedKey, spanId: changed.mutatedSpanId };
       return { kind: 'response', bytes: modelEnvelope(changed.draft, `${active.id}-${responseIndex}`, 'known') };
     }
-    return { kind: 'response', bytes: modelEnvelope(output, `${active.id}-${responseIndex}`, 'known') };
+    return { kind: 'response', bytes: modelEnvelope(repairWire(output, payload), `${active.id}-${responseIndex}`, 'known') };
   }
   if (stage === 'brief_review') {
     active.reviewCounts.brief += 1;
@@ -591,6 +624,21 @@ async function main() {
       return { receipt, assessment, brief, result };
     };
 
+    const scalarRepair = makeScenario('assessment-scalar-schema-repair', { invalidRequirement: true });
+    const scalarRun = await runReadyFlow(scalarRepair, [1, 3, 4], [1, 2], 'assessment');
+    assert.equal(scalarRun.assessment.assessment.comparisons.length, 1);
+    assert.equal(scalarRun.assessment.assessment.comparisons[0].requirementQuote,
+      scalarRun.assessment.assessment.requestConstraints.product_version[0]);
+    assert.ok(scalarRun.assessment.assessment.claims.every((claim) => !/^comparison-\d+-requirement$/u.test(claim.claimId)));
+    await saveJson(out, 'scalar-assessment-terminal.json', scalarRun.assessment);
+    await saveJson(out, 'scalar-brief-terminal.json', scalarRun.brief);
+    const scalarAttempts = await phaseRows(scalarRun.receipt.jobId, 'assessment');
+    const scalarPlan = (await repairRows(scalarRun.receipt.jobId))[0].plan_json;
+    assert.deepEqual(scalarPlan.editablePaths, [['cases', 'elm-bulk-integration', 'artifactWork', 'batch-adapter-notes', 'obligations', 0, 'requirements', 0, 'requirement']]);
+    assert.deepEqual(scalarAttempts[1].raw_output, {
+      slot_1: fixtureData.fixtures.get('assessment_draft').output.cases['elm-bulk-integration'].artifactWork['batch-adapter-notes'].obligations[0].requirements[0].requirement,
+    });
+
     // Known schema defect: slot 1 stays invalid/raw; repair uses slot 3; review is fresh at slot 4.
     const schemaRepair = makeScenario('assessment-schema-repair', { invalidCheckpoint: true });
     const schemaRun = await runReadyFlow(schemaRepair, [1, 3, 4], [1, 2], 'assessment');
@@ -607,14 +655,14 @@ async function main() {
     assert.ok(schemaRepairDraftCall, 'SCHEMA_REPAIR_REQUEST_NOT_CAPTURED');
     const schemaRepairPayload = parseWorkerPayload(JSON.parse((await readFile(join(out, schemaRepairDraftCall.requestFile))).toString('utf8')));
     assert.deepEqual(schemaRepairPayload.repairOriginalDraft, schemaAttempts[0].raw_output, 'REPAIR_REQUEST_DID_NOT_INCLUDE_RAW_ORIGINAL');
-    assert.ok(schemaRepairPayload.repairDefects?.length && schemaRepairPayload.repairEditablePaths?.length, 'SCHEMA_REPAIR_REQUEST_MISSING_BOUNDED_PLAN');
+    assert.ok(schemaRepairPayload.repairDefects?.length && !schemaRepairPayload.repairSlots, 'ROOT_SCHEMA_REPAIR_MUST_RECONSTRUCT_FULL_DRAFT');
     const freshAssessmentReview = schemaRepair.calls.find((call) => call.stage === 'assessment_review');
     const freshReviewPayload = JSON.parse((await readFile(join(out, freshAssessmentReview.requestFile))).toString('utf8'));
     const freshReviewData = parseWorkerPayload(freshReviewPayload);
     assert.ok(freshReviewData.historicalContext?.completeAssessmentDraft, 'FRESH_REVIEW_DID_NOT_RECEIVE_WHOLE_FINAL_DRAFT');
     assert.ok(!Object.hasOwn(freshReviewData, 'repairDefects')
       && !Object.hasOwn(freshReviewData, 'repairOriginalDraft')
-      && !Object.hasOwn(freshReviewData, 'repairEditablePaths'), 'PRIOR_REPAIR_FEEDBACK_COPIED_TO_FRESH_REVIEW');
+      && !Object.hasOwn(freshReviewData, 'repairSlots'), 'PRIOR_REPAIR_FEEDBACK_COPIED_TO_FRESH_REVIEW');
     const repair = (await repairRows(schemaRun.receipt.jobId))[0];
     assert.equal(repair.review_attempt_id, null, 'SCHEMA_REPAIR_SHOULD_NOT_FABRICATE_INITIAL_REVIEW');
     assert.equal(Number(repair.amount_micro_usd), 1_200_000);
@@ -640,12 +688,12 @@ async function main() {
     assert.equal(Number(briefRepairRow.amount_micro_usd), 1_200_000);
     assert.equal(briefRepairRow.review_attempt_id, (await phaseRows(briefRun.receipt.jobId, 'brief')).find((item) => Number(item.call_index) === 2).id);
     const briefAttempts = await phaseRows(briefRun.receipt.jobId, 'brief');
-    assert.deepEqual(briefAttempts[2].raw_output, fixtureData.fixtures.get('brief_draft').output, 'BRIEF_REPAIR_DID_NOT_RESTORE_VALID_WIRE');
     const briefRepairDraftCall = briefRepair.calls.find((call) => call.stage === 'brief_draft' && call.repairing);
     assert.ok(briefRepairDraftCall, 'BRIEF_REPAIR_REQUEST_NOT_CAPTURED');
     const briefRepairPayload = parseWorkerPayload(JSON.parse((await readFile(join(out, briefRepairDraftCall.requestFile))).toString('utf8')));
     assert.deepEqual(briefRepairPayload.repairOriginalDraft, briefAttempts[0].raw_output, 'BRIEF_REPAIR_DID_NOT_INCLUDE_DEFECTIVE_ORIGINAL');
-    assert.deepEqual(briefRepairPayload.repairEditablePaths, briefRepairRow.plan_json.editablePaths, 'BRIEF_REPAIR_REQUEST_PATHS_NOT_BOUND_TO_STORED_PLAN');
+    assert.deepEqual(briefRepairPayload.repairSlots.map(({ path }) => path), briefRepairRow.plan_json.editablePaths, 'BRIEF_REPAIR_REQUEST_PATHS_NOT_BOUND_TO_STORED_PLAN');
+    assert.deepEqual(briefAttempts[2].raw_output, repairWire(fixtureData.fixtures.get('brief_draft').output, briefRepairPayload), 'BRIEF_REPAIR_DID_NOT_RETAIN_SCOPED_RAW_WIRE');
     const briefRepairCalls = briefRepair.calls.filter((call) => call.stage === 'brief_review');
     assert.equal(briefRepairCalls.length, 2, 'BRIEF_REPAIR_DID_NOT_GET_FRESH_FULL_REVIEW');
     const initialReviewPayload = parseWorkerPayload(JSON.parse((await readFile(join(out, briefRepairCalls[0].requestFile))).toString('utf8')));
@@ -662,7 +710,7 @@ async function main() {
     assert.ok(freshBriefReviewData.historicalContext?.completeBriefDraft, 'FRESH_BRIEF_REVIEW_DID_NOT_RECEIVE_WHOLE_FINAL_DRAFT');
     assert.ok(!Object.hasOwn(freshBriefReviewData, 'repairDefects')
       && !Object.hasOwn(freshBriefReviewData, 'repairOriginalDraft')
-      && !Object.hasOwn(freshBriefReviewData, 'repairEditablePaths'), 'FRESH_BRIEF_REVIEW_RECEIVED_PRIOR_FEEDBACK');
+      && !Object.hasOwn(freshBriefReviewData, 'repairSlots'), 'FRESH_BRIEF_REVIEW_RECEIVED_PRIOR_FEEDBACK');
     const freshBriefReviewOutput = JSON.parse(JSON.parse((await readFile(join(out, briefRepairCalls[1].responseFile))).toString('utf8')).choices[0].message.content);
     assert.equal(freshBriefReviewOutput.claimVerdicts[initialCarrier.claimId], 'supported', 'FRESH_BRIEF_REVIEW_DID_NOT_ACCEPT_CORRECTED_REQUEST_CARRIER');
 

@@ -10,6 +10,7 @@ import { Popover } from "@base-ui/react/popover";
 import { Tabs } from "@base-ui/react/tabs";
 import { WorkflowDrawer } from "./workflow-drawer";
 import { AppShell } from "./shell";
+import { requestSpans } from "../src/server/request-constraints";
 import type {
   ArtifactAssessment,
   ArtifactReview,
@@ -35,6 +36,7 @@ import type {
   PassageSearchResponse,
   PassageView,
   PhaseState,
+  RequestConstraintDisagreement,
   RequestConstraints,
   Selection,
   SourceRef,
@@ -127,6 +129,9 @@ function isClaim(value: unknown): value is Claim {
     && isTextList(value.requestQuotes)
     && isTextList(value.dependsOnClaimIds);
 }
+function isAssessmentGoalLink(value: unknown): value is { requestQuote: string; claimId: string } {
+  return isRecord(value) && isText(value.requestQuote) && isText(value.claimId);
+}
 
 function isArtifact(value: unknown): value is ArtifactAssessment {
   return isRecord(value)
@@ -167,10 +172,11 @@ function isComparison(value: unknown): value is ComparisonRow {
   return isRecord(value) && isText(value.caseId) && isText(value.artifactId)
     && ["checked_decision", "context_only", "missing_evidence"].includes(value.implicationEffect as string)
     && ["product_version", "environment", "scale", "identity_access", "recovery_operations"].includes(value.dimension as string)
-    && (value.requirementClaimId === null || isText(value.requirementClaimId))
+    && !Object.hasOwn(value, "requirementClaimId")
+    && (value.requirementQuote === null || isText(value.requirementQuote))
     && isText(value.evidenceClaimId) && isText(value.assessmentClaimId) && isText(value.implicationClaimId)
     && ["match", "mismatch", "unknown"].includes(value.relation as string)
-    && (value.requirementClaimId !== null || value.relation === "unknown");
+    && (value.requirementQuote !== null || value.relation === "unknown");
 }
 
 function isRequestConstraints(value: unknown): value is RequestConstraints {
@@ -178,6 +184,21 @@ function isRequestConstraints(value: unknown): value is RequestConstraints {
     && Object.keys(value).length === 5
     && ["product_version", "environment", "scale", "identity_access", "recovery_operations"]
       .every((dimension) => isTextList(value[dimension]) && value[dimension].length <= 64);
+}
+function isRequestConstraintDisagreement(value: unknown): value is RequestConstraintDisagreement {
+  return isRecord(value) && Object.keys(value).length === 3
+    && ["product_version", "environment", "scale", "identity_access", "recovery_operations"].includes(value.dimension as string)
+    && isTextList(value.draftQuotes) && value.draftQuotes.length <= 64
+    && isTextList(value.reviewQuotes) && value.reviewQuotes.length <= 64;
+}
+function isRequestConstraintDisagreementList(value: unknown): value is RequestConstraintDisagreement[] {
+  return Array.isArray(value) && value.length <= 5 && value.every(isRequestConstraintDisagreement)
+    && new Set(value.map((item) => item.dimension)).size === value.length;
+}
+function sameTextSet(left: string[], right: string[]): boolean {
+  for (const quote of left) if (!right.includes(quote)) return false;
+  for (const quote of right) if (!left.includes(quote)) return false;
+  return true;
 }
 function isArtifactReview(value: unknown): value is ArtifactReview {
   if (!isRecord(value) || !isText(value.caseId) || !isText(value.artifactId)
@@ -189,7 +210,12 @@ function isArtifactReview(value: unknown): value is ArtifactReview {
   return (decision.disposition === null || dispositions.includes(decision.disposition as BriefDisposition))
     && isSourceRefs(decision.historicalEvidence) && isTextList(decision.requestQuotes)
     && Array.isArray(decision.adaptations) && decision.adaptations.every(condition)
-    && Array.isArray(decision.checks) && decision.checks.every(condition)
+    && Array.isArray(decision.checks) && decision.checks.every((item: unknown) => condition(item)
+      && isRecord(item) && Array.isArray(item.requirements) && item.requirements.length <= 16
+      && item.requirements.every((requirement: unknown) => isRecord(requirement)
+        && isText(requirement.requirement) && isText(requirement.requestQuote)
+        && requirement.requestQuote.includes(requirement.requirement)
+        && isTextList(item.requestQuotes) && item.requestQuotes.includes(requirement.requestQuote)))
     && (value.verdict === "supported" || value.reasons.length > 0)
     && value.reasons.every((reason: unknown) => isRecord(reason)
       && ["history", "request_constraint", "adaptation", "check", "disposition"].includes(reason.target as string)
@@ -222,21 +248,35 @@ function isAssessment(value: unknown, request: string): value is AssessmentResul
     || !Array.isArray(value.comparisons) || value.comparisons.length > 24 || !value.comparisons.every(isComparison)
     || !Array.isArray(value.nextActions) || value.nextActions.length > 3
     || !value.nextActions.every((item: unknown) => isRecord(item) && isText(item.caseId) && isText(item.artifactId) && isText(item.claimId))
+    || (value.assessmentGoals !== undefined && (!Array.isArray(value.assessmentGoals) || !value.assessmentGoals.every(isAssessmentGoalLink)))
     || !isCount(value.withheldClaimCount)) return false;
+  const rawDisagreements = value.requestConstraintDisagreements;
+  if (rawDisagreements !== undefined && !isRequestConstraintDisagreementList(rawDisagreements)) return false;
+  const requestConstraintDisagreements = rawDisagreements ?? [];
   const requestConstraints = value.requestConstraints;
   const missingEvidenceReview = value.missingEvidenceReview;
   if (Object.values(requestConstraints).some((quotes) => quotes.some((quote) => !request.includes(quote)))) return false;
+  if (requestConstraintDisagreements.some(({ dimension, draftQuotes, reviewQuotes }) =>
+    draftQuotes.some((quote) => !request.includes(quote))
+    || reviewQuotes.some((quote) => !request.includes(quote))
+    || !sameTextSet(reviewQuotes, requestConstraints[dimension])
+    || sameTextSet(draftQuotes, reviewQuotes))) return false;
   const claims = new Map<string, Claim>(value.claims.map((claim: Claim) => [claim.claimId, claim]));
+  const goals = value.assessmentGoals as { requestQuote: string; claimId: string }[] | undefined;
+  if (goals?.some((goal) => !request.includes(goal.requestQuote))) return false;
   if (claims.size !== value.claims.length || value.claims.some((claim: Claim) => claim.dependsOnClaimIds.some((id) => !claims.has(id)))) return false;
+  let requestQuoteSpans;
+  try { requestQuoteSpans = requestSpans(request); } catch { return false; }
+  const spanQuotes = new Set(requestQuoteSpans.map((span) => span.text));
   if (!value.comparisons.every((row: ComparisonRow) =>
-    (row.requirementClaimId === null) === (requestConstraints[row.dimension].length === 0) &&
-    (row.requirementClaimId === null || (claims.get(row.requirementClaimId)?.kind === "interpretation"
-      && claims.get(row.requirementClaimId)?.requestQuotes.length === 1))
+    !requestConstraintDisagreements.some((item) => item.dimension === row.dimension) &&
+    (row.requirementQuote === null ? requestConstraints[row.dimension].length === 0
+      : spanQuotes.has(row.requirementQuote) && requestConstraints[row.dimension].includes(row.requirementQuote))
     && claims.get(row.evidenceClaimId)?.kind === "source_fact"
     && claims.get(row.assessmentClaimId)?.kind === "interpretation"
     && claims.get(row.implicationClaimId)?.kind === (row.implicationEffect === "checked_decision" ? "recommendation" : "interpretation")
     && claims.get(row.assessmentClaimId)?.dependsOnClaimIds.includes(row.evidenceClaimId)
-    && (row.requirementClaimId === null || claims.get(row.assessmentClaimId)?.dependsOnClaimIds.includes(row.requirementClaimId))
+    && (row.requirementQuote === null || claims.get(row.assessmentClaimId)?.requestQuotes.includes(row.requirementQuote))
     && claims.get(row.implicationClaimId)?.dependsOnClaimIds.includes(row.assessmentClaimId))) return false;
   const cases: CaseAssessment[] = value.cases;
   if (!value.missingEvidenceRequests.every((item: AssessmentResult["missingEvidenceRequests"][number]) => {
@@ -494,10 +534,11 @@ function PassageCard({ sourceRef, inspect }: { sourceRef: SourceRef; inspect: In
   </Collapsible.Root>;
 }
 
-function ClaimCard({ claim, inspect }: { claim: Claim; inspect: InspectPassage }) {
+function ClaimCard({ claim, inspect, assessmentGoalQuotes }: { claim: Claim; inspect: InspectPassage; assessmentGoalQuotes?: string[] }) {
   return (
     <article className="claim-card">
       <div className="card-heading"><Badge tone={claim.kind}>{label(claim.kind)}</Badge></div>
+      {assessmentGoalQuotes?.length ? <StringList title="Checked assessment answer for" items={assessmentGoalQuotes} /> : null}
       <p>{claim.text}</p>
       {claim.requestQuotes.length > 0 && <StringList title="Client request excerpts" items={claim.requestQuotes} />}
       <SourceLinks refs={claim.sourceRefs} inspect={inspect} />
@@ -544,7 +585,7 @@ function ComparisonTable({ rows, claims, inspect }: { rows: ComparisonRow[]; cla
       <thead><tr><th scope="col">Dimension</th><th scope="col">Current requirement</th><th scope="col">Past evidence</th><th scope="col">Applicability</th><th scope="col">Reuse implication</th></tr></thead>
       <tbody>{rows.map((row) => <tr key={row.assessmentClaimId}>
         <th scope="row">{label(row.dimension)}</th>
-        <td>{row.requirementClaimId === null ? "Unknown — not stated in this request." : claims.get(row.requirementClaimId)?.requestQuotes[0]}</td>
+        <td>{row.requirementQuote ?? "Unknown — not stated in this request."}</td>
         <td>{claims.get(row.evidenceClaimId)?.text}<SourceLinks refs={claims.get(row.evidenceClaimId)?.sourceRefs ?? []} inspect={inspect} compact /></td>
         <td><Badge tone={row.relation === "unknown" ? "unknown" : row.relation === "mismatch" ? "failed" : "neutral"}>{row.relation === "unknown" ? "Unknown" : row.relation === "match" ? "Match" : "Mismatch"}</Badge><p>{claims.get(row.assessmentClaimId)?.text}</p></td>
         <td>{claims.get(row.implicationClaimId)?.text}<SourceLinks refs={claims.get(row.implicationClaimId)?.sourceRefs ?? []} inspect={inspect} compact /></td>
@@ -1610,6 +1651,17 @@ function App({ active }: { active: boolean }) {
     return () => controller.abort();
   }, [assessment, active]);
   const assessmentClaims = useMemo(() => new Map((assessment?.claims ?? []).map((claim) => [claim.claimId, claim] as const)), [assessment]);
+  const assessmentGoalQuotes = useMemo(() => {
+    const quotes = new Map<string, string[]>();
+    for (const goal of assessment?.assessmentGoals ?? []) {
+      if (!assessmentClaims.has(goal.claimId)) continue;
+      const existing = quotes.get(goal.claimId);
+      if (existing) existing.push(goal.requestQuote);
+      else quotes.set(goal.claimId, [goal.requestQuote]);
+    }
+    return quotes;
+  }, [assessment, assessmentClaims]);
+  const requestConstraintDisagreements = assessment?.requestConstraintDisagreements ?? [];
   const briefClaims = useMemo(() => new Map((job?.brief?.claims ?? []).map((claim) => [claim.claimId, claim] as const)), [job?.brief]);
   const checkedLeads = (assessment?.leads ?? []).filter((lead) => claimsFor(lead.reasonClaimIds, assessmentClaims).length > 0);
   const checkedContrasts = (assessment?.contrasts ?? []).filter((lead) => claimsFor(lead.reasonClaimIds, assessmentClaims).length > 0);
@@ -2004,6 +2056,19 @@ function App({ active }: { active: boolean }) {
           </div>
         )}
 
+        {assessmentAvailable && step >= 2 && requestConstraintDisagreements.length > 0 && <section className="content-section" aria-labelledby="constraint-disagreements-title">
+          <div className="notice notice-warning">
+            <h3 id="constraint-disagreements-title">Request constraints not agreed</h3>
+            <p>Each disputed category is Unknown. Comparisons and work that depend on it are withheld. Unknown is not evidence that permission exists or that access is approved.</p>
+            <ul>{requestConstraintDisagreements.map(({ dimension, draftQuotes, reviewQuotes }) => <li key={dimension}>
+              <strong>{label(dimension)} — Unknown</strong>
+              <h4>Draft request quotations</h4>
+              {draftQuotes.length > 0 ? <ul>{draftQuotes.map((quote) => <li key={quote}><q>{quote}</q></li>)}</ul> : <p className="field-hint">No request quotation was assigned.</p>}
+              <h4>Independent-review request quotations</h4>
+              {reviewQuotes.length > 0 ? <ul>{reviewQuotes.map((quote) => <li key={quote}><q>{quote}</q></li>)}</ul> : <p className="field-hint">No request quotation was assigned.</p>}
+            </li>)}</ul>
+          </div>
+        </section>}
         {step === 2 && (
           <section className="screen" aria-labelledby="examples-title">
             <div className="screen-heading">
@@ -2124,7 +2189,7 @@ function App({ active }: { active: boolean }) {
                 </Tabs.Panel>
                 <Tabs.Panel value="claims">
                   <h3>Checked facts, interpretations &amp; recommendations</h3>
-                  {assessment.claims.length === 0 ? <p className="empty-state">No checked claims were returned.</p> : <div className="claim-list">{assessment.claims.map((claim) => <ClaimCard key={claim.claimId} claim={claim} inspect={setPassageRef} />)}</div>}
+                  {assessment.claims.length === 0 ? <p className="empty-state">No checked claims were returned.</p> : <div className="claim-list">{assessment.claims.map((claim) => <ClaimCard key={claim.claimId} claim={claim} inspect={setPassageRef} assessmentGoalQuotes={assessmentGoalQuotes.get(claim.claimId)} />)}</div>}
                 </Tabs.Panel>
                 <Tabs.Panel value="coverage">
                   <h3>Evidence coverage across all cases</h3>

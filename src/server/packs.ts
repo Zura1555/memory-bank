@@ -1,4 +1,4 @@
-import type { AssessmentResult, BriefDisposition, BriefItem, BriefResult, Claim, KnowledgeCard, PassageView, Selection, SourceRef } from "../shared/protocol.ts";
+import type { AssessmentResult, BriefDisposition, BriefItem, BriefResult, Claim, KnowledgeCard, PassageView, RequestConstraintDisagreement, Selection, SourceRef } from "../shared/protocol.ts";
 import { capabilityHash } from "./auth.ts";
 import { EvidenceUnavailable, knowledgeCards, loadCorpus, sourceVersion, type CorpusSnapshot } from "./corpus.ts";
 import { database } from "./db.ts";
@@ -41,8 +41,11 @@ export interface StarterPack {
   request: string;
   corpus: { version: string; sha256: string };
   boundaries: string[];
-  inventory: PackArtifact[];
   brief: BriefResult;
+  inventory: PackArtifact[];
+  assessmentGoals: { requestQuote: string; claimId: string }[];
+  assessmentGoalClaims: Claim[];
+  requestConstraintDisagreements?: RequestConstraintDisagreement[];
   blockingQuestions: Claim[];
   assessmentHistory: Claim[];
   records: KnowledgeCard[];
@@ -111,6 +114,27 @@ export function buildStarterPack(job: JobRecord, corpus: CorpusSnapshot, origin:
   // Keep explicitly case-linked historical qualifications separate from item claims.
   const assessmentHistory = assessmentHistoryClaims(assessment, selections, claims, corpus);
   const assessmentClaims = selectedClaims(assessment.claims, selected, corpus);
+  const allAssessmentClaims = new Map(assessment.claims.map((claim) => [claim.claimId, claim]));
+  const hasGoalDependencyClosure = (claimId: string, visiting = new Set<string>()): boolean => {
+    if (visiting.has(claimId)) return false;
+    const claim = allAssessmentClaims.get(claimId);
+    if (!claim) return false;
+    visiting.add(claimId);
+    const valid = claim.dependsOnClaimIds.every((dependency) => hasGoalDependencyClosure(dependency, visiting));
+    visiting.delete(claimId);
+    return valid;
+  };
+  const assessmentGoals = (assessment.assessmentGoals ?? []).filter((goal) => hasGoalDependencyClosure(goal.claimId));
+  const assessmentGoalClaimIds = new Set<string>();
+  const includeGoalDependencies = (claimId: string): void => {
+    if (assessmentGoalClaimIds.has(claimId)) return;
+    const claim = allAssessmentClaims.get(claimId);
+    if (!claim) return;
+    assessmentGoalClaimIds.add(claimId);
+    for (const dependency of claim.dependsOnClaimIds) includeGoalDependencies(dependency);
+  };
+  for (const goal of assessmentGoals) includeGoalDependencies(goal.claimId);
+  const assessmentGoalClaims = assessment.claims.filter((claim) => assessmentGoalClaimIds.has(claim.claimId));
   const assessmentIds = new Set(assessmentClaims.map((claim) => claim.claimId));
   const inventory: PackArtifact[] = selections.map((selection) => {
     const { version, artifact } = sourceVersion(corpus, selection.versionId);
@@ -139,7 +163,7 @@ export function buildStarterPack(job: JobRecord, corpus: CorpusSnapshot, origin:
   const blockingQuestions = assessmentClaims.filter((claim) => blockingIds.has(claim.claimId));
   const records = knowledgeCards(corpus).filter((record) => record.evidence.length > 0 && record.evidence.every((ref) => selected.has(identity(ref))));
   const refs = new Map<string, SourceRef>();
-  for (const ref of [...claims.flatMap((claim) => claim.sourceRefs), ...blockingQuestions.flatMap((claim) => claim.sourceRefs), ...assessmentHistory.flatMap((claim) => claim.sourceRefs), ...records.flatMap((record) => record.evidence)]) refs.set(ref.passageId, ref);
+  for (const ref of [...claims.flatMap((claim) => claim.sourceRefs), ...assessmentGoalClaims.flatMap((claim) => claim.sourceRefs), ...blockingQuestions.flatMap((claim) => claim.sourceRefs), ...assessmentHistory.flatMap((claim) => claim.sourceRefs), ...records.flatMap((record) => record.evidence)]) refs.set(ref.passageId, ref);
   // Selected passages stay available offline even if their recommendation was withheld.
   for (const selection of selections) for (const passageId of selection.passageIds) refs.set(passageId, { ...selection, passageId });
   const evidence = [...refs.values()].map((ref) => {
@@ -151,7 +175,9 @@ export function buildStarterPack(job: JobRecord, corpus: CorpusSnapshot, origin:
     schemaVersion: 1 as const, fictional: true as const, jobId: job.id,
     createdAt: job.created_at.toISOString(), expiresAt: job.expires_at.toISOString(), request: job.request_text,
     corpus: { version: job.corpus_version, sha256: job.corpus_sha256 },
-    boundaries, inventory, brief, blockingQuestions, assessmentHistory, records, evidence,
+    boundaries,
+    ...(assessment.requestConstraintDisagreements?.length ? { requestConstraintDisagreements: assessment.requestConstraintDisagreements } : {}),
+    inventory, brief, assessmentGoals, assessmentGoalClaims, blockingQuestions, assessmentHistory, records, evidence,
   };
 }
 
@@ -161,7 +187,17 @@ const text = (value: string) => value.replace(/[\\`*_{}\[\]()<>#+.!|~\-]/gu, "\\
 export function starterPackMarkdown(pack: StarterPack): string {
   const lines = ["# Evidence-linked starter pack", "", ...pack.boundaries.map((value) => `> ${text(value)}`), "",
     `Job: ${text(pack.jobId)} · Created: ${pack.createdAt} · Expires: ${pack.expiresAt}`,
-    `Pinned corpus: ${text(pack.corpus.version)} · SHA-256: ${pack.corpus.sha256}`, "", "## Client request", text(pack.request), "", "## Selected artifact/version inventory"];
+    `Pinned corpus: ${text(pack.corpus.version)} · SHA-256: ${text(pack.corpus.sha256)}`, "", "## Client request", text(pack.request)];
+  if (pack.requestConstraintDisagreements?.length) {
+    lines.push("", "## Request constraint disagreements — disputed dimensions are Unknown",
+      "Comparisons and implication claims in disputed dimensions, plus any work depending on them, are withheld as Unknown, never as a proven match or approved permission. If whole-request quotation coverage differs, all implementation offerings are withheld; with equal coverage, independently supported artifact decisions may remain.");
+    for (const disagreement of pack.requestConstraintDisagreements) {
+      lines.push("", `### ${text(disagreement.dimension)} — Unknown`,
+        `Draft quotations: ${disagreement.draftQuotes.map(text).join(", ") || "none recorded"}`,
+        `Independent review quotations: ${disagreement.reviewQuotes.map(text).join(", ") || "none recorded"}`);
+    }
+  }
+  lines.push("", "## Selected artifact/version inventory");
   for (const item of pack.inventory) lines.push("", `### ${text(identity(item))}`, text(item.title), text(item.status),
     `SHA-256: ${item.sha256}`, `Media type: ${text(item.mimeType)} · Stated date: ${item.statedDate ?? "unknown"}`,
     `[Live exact-original link — not bundled](<${item.originalUrl}>)`,
@@ -181,6 +217,10 @@ export function starterPackMarkdown(pack: StarterPack): string {
       ...claim.requestQuotes.map((quote) => `Request quote: ${text(quote)}`));
   };
   lines.push("", `Withheld brief claims: ${pack.brief.withheldClaimCount}. Withheld content is not exported.`);
+  lines.push("", "## Checked assessment answers — cited responses, not selected brief instructions");
+  for (const goal of pack.assessmentGoals) lines.push(`- Request: ${text(goal.requestQuote)}; checked answer claim: ${text(goal.claimId)}`);
+  if (!pack.assessmentGoals.length) lines.push("No linked checked assessment answers were retained; legacy assessments may not include this linkage.");
+  renderClaims("Checked claims supporting assessment answers", pack.assessmentGoalClaims);
   renderClaims("Checked brief claims / adaptation and verification checklist", pack.brief.claims);
   renderClaims("Blocking questions and checks — assessment evidence, not resolved by export", pack.blockingQuestions);
   if (pack.assessmentHistory.length) renderClaims("Checked assessment historical context — case-level only, not selected-procedure history", pack.assessmentHistory);

@@ -66,7 +66,7 @@ async function fixture() {
       });
       const checks = checkClaims.map((claim, checkIndex) => ({
         kind: Object.keys(OPERATION_CHECKS.access_provisioning)[checkIndex] as keyof typeof OPERATION_CHECKS.access_provisioning,
-        text: claim.text, sourceRefs, requestQuotes: [],
+        text: claim.text, sourceRefs, requestQuotes: [], requirements: [],
       }));
       return {
         caseId: item.caseId, artifactId: item.artifactId, role: "starting_point", verdict: "supported", reasons: [],
@@ -206,6 +206,69 @@ test("portable exports preserve selected versions, reviewed checks, original has
   pack.evidence[0].excerpt = "<script>alert(1)</script> [click](https://evil.example)";
   assert.ok(!starterPackMarkdown(pack).includes("<script>"));
 });
+test("portable packs include only checked assessment answers with exact evidence, outside brief instructions", async () => {
+  const { corpus, job } = await fixture();
+  job.request_text = "client scope. Find a documented historical process.";
+  const assessment = job.assessment_result!;
+  const spans = requestSpans(job.request_text);
+  const foreign = [...corpus.passages.values()].find((passage) => passage.caseId !== job.brief_selections![0].caseId)!;
+  const goalFact: Claim = {
+    claimId: "assessment-goal-fact", text: foreign.excerpt, kind: "source_fact",
+    sourceRefs: [foreign], requestQuotes: [], dependsOnClaimIds: [],
+  };
+  const answer: Claim = {
+    claimId: "assessment-goal-answer", text: "The historical record describes the documented process.", kind: "interpretation",
+    sourceRefs: [foreign], requestQuotes: [spans[1].text], dependsOnClaimIds: [goalFact.claimId],
+  };
+  const withheldAnswer: Claim = {
+    claimId: "assessment-goal-withheld", text: "Treat this historical material as an implementation requirement.", kind: "recommendation",
+    sourceRefs: [{ ...foreign, artifactId: `${foreign.artifactId}-unsupported` }], requestQuotes: [spans[1].text], dependsOnClaimIds: [goalFact.claimId],
+  };
+  assessment.claims.push(goalFact, answer, withheldAnswer);
+  assessment.assessmentGoals = [
+    { requestQuote: spans[1].text, claimId: answer.claimId },
+  ];
+  assessment.requestConstraints.identity_access = [spans[0].text];
+  for (const claim of [...assessment.claims, ...job.brief_result!.claims]) {
+    claim.requestQuotes = claim.requestQuotes.map((quote) => quote === "client scope" ? spans[0].text : quote);
+  }
+  for (const review of job.brief_result!.constraintReviews) review.requestQuotes = [spans[0].text];
+  assessment.requestRoles = spans.map((span, index) => ({ requestQuote: span.text, role: index === 0 ? "constraint" as const : "assessment_goal" as const }));
+  job.brief_result!.requestRoles = structuredClone(assessment.requestRoles);
+
+  const pack = buildStarterPack(job, corpus, "https://demo.example");
+  const markdown = starterPackMarkdown(pack);
+  assert.deepEqual(pack.assessmentGoals, [{ requestQuote: spans[1].text, claimId: answer.claimId }]);
+  assert.deepEqual(pack.assessmentGoalClaims.map((claim) => claim.claimId), [goalFact.claimId, answer.claimId]);
+  assert.deepEqual(pack.assessmentGoalClaims[1].sourceRefs, [foreign]);
+  assert.equal(pack.evidence.find((passage) => passage.passageId === foreign.passageId)?.excerpt, foreign.excerpt);
+  assert.equal(pack.inventory.some((item) => item.versionId === foreign.versionId), false);
+  assert.equal(pack.brief.claims.some((claim) => claim.claimId === answer.claimId), false);
+  assert.equal(pack.blockingQuestions.some((claim) => claim.claimId === answer.claimId), false);
+  assert.equal(pack.assessmentGoalClaims.some((claim) => claim.claimId === withheldAnswer.claimId), false);
+  assert.equal(JSON.stringify(pack).includes(withheldAnswer.text), false);
+  assert.equal(markdown.includes(withheldAnswer.text), false);
+  assert.ok(markdown.includes("## Checked assessment answers"));
+  assert.ok(markdown.includes("not selected brief instructions"));
+  assert.ok(markdown.includes(spans[1].text.replaceAll(".", "\\.")));
+  assert.ok(markdown.includes(foreign.passageId.replaceAll("-", "\\-")));
+  assert.ok(markdown.includes(foreign.excerpt.replace(/[\\`*_{}\[\]()<>#+.!|~\-]/gu, "\\$&")));
+  assessment.assessmentGoals.push({ requestQuote: spans[1].text, claimId: withheldAnswer.claimId });
+  assert.throws(() => buildStarterPack(job, corpus, "https://demo.example"), HttpFailure,
+    "An unfulfilled required answer must prevent exporting implementation work.");
+});
+
+test("an assessment with a real request-coverage gap cannot export implementation work", async () => {
+  const { corpus, job } = await fixture();
+  job.assessment_result!.requestConstraints.identity_access = ["client scope"];
+  job.assessment_result!.requestConstraintDisagreements = [{
+    dimension: "identity_access",
+    draftQuotes: [],
+    reviewQuotes: ["client scope"],
+  }];
+  assert.throws(() => buildStarterPack(job, corpus, "https://demo.example"), (error) =>
+    error instanceof HttpFailure && error.status === 422);
+});
 test("assessment history exports as case context with exact provenance, not selected-procedure dependencies", async () => {
   const { corpus, job, countHistory } = await elmAssessmentContextFixture();
   const pack = buildStarterPack(job, corpus, "https://demo.example");
@@ -283,9 +346,9 @@ test("checked briefs and both portable formats retain independently reviewed exa
   const draft = { reuse: [], adapt: [item], verify: [], claims: [fact, recommendation] };
   const key = `${selection.caseId}/${selection.artifactId}/${selection.versionId}`;
   const schema = reviewSchema({ claimIds: draft.claims.map((claim) => claim.claimId), selections: [selection] }, job.request_text);
-  const wireReview = { constraintQuotes: { [key]: [requestSpans(job.request_text)[0].spanId] }, claimVerdicts: Object.fromEntries(draft.claims.map((claim) => [claim.claimId, "supported"])) };
+  const wireReview = { constraintQuotes: { [key]: [requestSpans(job.request_text)[0].spanId] }, requestRoles: Object.fromEntries(requestSpans(job.request_text).map(({ spanId }) => [spanId, "constraint"])), claimVerdicts: Object.fromEntries(draft.claims.map((claim) => [claim.claimId, "supported"])) };
   const review = briefSupportReviewSchema.parse(schema.parse(wireReview));
-  const requirements = { request: job.request_text, constraintReviews: review.constraintReviews };
+  const requirements = { request: job.request_text, constraintReviews: review.constraintReviews, requestRoles: review.requestRoles };
   const check = (candidate = draft, verdicts = validateSupportReview(candidate.claims, review)) =>
     buildCheckedBrief(candidate, verdicts, validateBriefDraft(candidate, job.request_text, [selection], corpus), requirements);
   const checked = check();
@@ -366,7 +429,7 @@ test("an assessment-accepted duration stays in the checked brief and both export
   assert.equal(markdown.includes("configured expiry"), false);
 });
 
-test("case-level requirement claims do not floor another item's brief coverage", async () => {
+test("case-level requirement quotations do not floor another item's brief coverage", async () => {
   const { job } = await fixture();
   const duration = "seven business days";
   const unrelated = "Security sign-off requires demonstrated removal.";
@@ -377,13 +440,8 @@ test("case-level requirement claims do not floor another item's brief coverage",
   recommendation.text = `The request asks for ${duration} of named access.`;
   job.assessment_result!.requestConstraints.identity_access = [duration];
   job.assessment_result!.requestConstraints.recovery_operations = [unrelated];
-  job.assessment_result!.claims.push({
-    claimId: "unrelated-requirement", kind: "interpretation",
-    text: `The current request states: ${unrelated}`,
-    sourceRefs: recommendation.sourceRefs, requestQuotes: [], dependsOnClaimIds: [],
-  });
   job.assessment_result!.comparisons.push({
-    caseId: adapt.caseId, artifactId: adapt.artifactId, implicationEffect: "missing_evidence", dimension: "recovery_operations", requirementClaimId: "unrelated-requirement",
+    caseId: adapt.caseId, artifactId: adapt.artifactId, implicationEffect: "missing_evidence", dimension: "recovery_operations", requirementQuote: unrelated,
     evidenceClaimId: recommendation.claimId, relation: "unknown",
     assessmentClaimId: recommendation.claimId, implicationClaimId: recommendation.claimId,
   });
@@ -392,6 +450,21 @@ test("case-level requirement claims do not floor another item's brief coverage",
   const adaptQuotes = floored.find((review) => review.versionId === adapt.versionId)?.requestQuotes ?? [];
   assert.ok(adaptQuotes.includes(duration), "The item's own assessment-accepted quotation still floors its coverage.");
   assert.ok(!adaptQuotes.includes(unrelated), "A case-level requirement statement is not this artifact's relevance judgment.");
+});
+
+test("legacy comparison request-claim snapshots cannot authorize either starter-pack export", async () => {
+  const { corpus, job } = await fixture();
+  const work = job.assessment_result!.cases[0].artifactWork[0];
+  const legacyRow = {
+    caseId: job.assessment_result!.cases[0].caseId, artifactId: work.artifactId,
+    implicationEffect: "context_only" as const, dimension: "environment" as const,
+    requirementQuote: null, requirementClaimId: "old-request-interpretation",
+    evidenceClaimId: work.claimIds[0], relation: "unknown" as const,
+    assessmentClaimId: work.claimIds[0], implicationClaimId: work.claimIds[0],
+  };
+  Reflect.deleteProperty(legacyRow, "requirementQuote");
+  job.assessment_result!.comparisons.push(legacyRow);
+  assert.throws(() => buildStarterPack(job, corpus, "https://demo.example"), EvidenceUnavailable);
 });
 
 test("expiry, incomplete jobs, changed corpus and unavailable selected originals block a new pack", async () => {
@@ -440,9 +513,11 @@ test("normalized clause coverage retains a decisive sentence tail through checke
   } } };
   const draft = schema.parse(wire);
   const review = briefSupportReviewSchema.parse(reviewSchema({ claimIds: draft.claims.map((claim) => claim.claimId), selections: [selection] }, job.request_text).parse({
-    constraintQuotes: { [key]: [spans[0].spanId] }, claimVerdicts: Object.fromEntries(draft.claims.map((claim) => [claim.claimId, "supported"])),
+    constraintQuotes: { [key]: [spans[0].spanId] },
+    requestRoles: Object.fromEntries(spans.map(({ spanId }) => [spanId, "constraint"])),
+    claimVerdicts: Object.fromEntries(draft.claims.map((claim) => [claim.claimId, "supported"])),
   }));
-  const requirements = { request: job.request_text, constraintReviews: review.constraintReviews, assessment: job.assessment_result! };
+  const requirements = { request: job.request_text, constraintReviews: review.constraintReviews, requestRoles: review.requestRoles, assessment: job.assessment_result! };
   const verdicts = validateSupportReview(draft.claims, review);
   const checked = buildCheckedBrief(draft, verdicts, validateBriefDraft(draft, job.request_text, [selection], corpus), requirements);
   assert.equal(checked.adapt[0]?.versionId, selection.versionId);
@@ -514,10 +589,12 @@ test("checked and independently reviewed requests require item-owned recommendat
       carrier.kind = "interpretation";
     }
     const prompt = briefReviewPrompt(request, selected, corpus, job.assessment_result!, draft);
+    const roleMap = Object.fromEntries(requestSpans(request).map(({ spanId }) => [spanId, "constraint"]));
     const rawReview = reviewSchema(prompt.reviewTargets!, request).parse({
       constraintQuotes: Object.fromEntries(selected.map((item) => [
         keyFor(item), item.versionId === affected.versionId ? reviewerQuotes.map((text) => requestSpans(request).find((span) => span.text === text)!.spanId) : [],
       ])),
+      requestRoles: roleMap,
       claimVerdicts: Object.fromEntries(draft.claims.map((claim) => [
         claim.claimId,
         claim.sourceRefs[0].versionId === affected.versionId && claim.kind === "recommendation" && claim.requestQuotes.includes(quote)
@@ -527,7 +604,7 @@ test("checked and independently reviewed requests require item-owned recommendat
     const review = briefSupportReviewSchema.parse(rawReview);
     const verdicts = validateSupportReview(draft.claims, review);
     const checked = buildCheckedBrief(draft, verdicts, validateBriefDraft(draft, request, selected, corpus), {
-      request, constraintReviews: review.constraintReviews, assessment: job.assessment_result!,
+      request, constraintReviews: review.constraintReviews, requestRoles: review.requestRoles, assessment: job.assessment_result!,
     });
     return {
       draft, checked,
@@ -656,7 +733,7 @@ test("Ibis outcome excerpts retain failed-attempt and correction qualifications 
         adaptations: selected ? [{ text: "Adapt the recorded handover to the current client.", sourceRefs: item.refs, requestQuotes: [] }] : [],
         checks: selected ? checkClaims.map((claim, index) => ({
           kind: Object.keys(OPERATION_CHECKS.recovery_handover)[index] as keyof typeof OPERATION_CHECKS.recovery_handover,
-          text: claim.text, sourceRefs: item.refs, requestQuotes: [],
+          text: claim.text, sourceRefs: item.refs, requestQuotes: [], requirements: [],
         })) : [],
         obligations: [],
       },
