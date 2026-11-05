@@ -51,6 +51,8 @@ import { isPassage } from "../src/ui/passage";
 import { refinedRequest } from "../src/ui/request-thread";
 import { PrivateUploadsProvider, RequestAttachments, usePrivateUploads } from "./uploads";
 import { SourceLibrary } from "./source-library";
+import { useSourceLookup } from "./source-lookup";
+import { locationEntries } from "../src/ui/source-labels";
 import type { SourceIndexStatus } from "../src/shared/uploads";
 import "./styles.css";
 
@@ -503,6 +505,7 @@ function StringList({ title, items }: { title: string; items: string[] }) {
 }
 
 function SourceLinks({ refs, inspect, compact = false, previews = false }: { refs: SourceRef[]; inspect: InspectPassage; compact?: boolean; previews?: boolean }) {
+  const lookup = useSourceLookup();
   if (refs.length === 0) return <p className="muted">No source references are available.</p>;
   const uniqueRefs = Array.from(new Map(refs.map((ref) => [`${ref.versionId}\u0000${ref.passageId}`, ref])).values());
   if (compact) return <div className="source-links" aria-label="Checked comparison evidence">{uniqueRefs.map((ref, index) =>
@@ -511,7 +514,7 @@ function SourceLinks({ refs, inspect, compact = false, previews = false }: { ref
     <PassageCard key={`${ref.caseId}-${ref.artifactId}-${ref.versionId}-${ref.passageId}`} sourceRef={ref} inspect={inspect} />)}</div>;
   return <div className="source-links" aria-label="Source records">{uniqueRefs.map((ref) =>
     <div className="source-link" key={`${ref.versionId}-${ref.passageId}`}>
-      <span className="token-pill">[{ref.caseId} / {ref.artifactId} · {ref.passageId}]</span>
+      <span className="token-pill" title={`${ref.caseId} / ${ref.artifactId} · ${ref.versionId} · ${ref.passageId}`}>[{lookup.refLabel(ref)}]</span>
       <button className="text-button" type="button" onClick={() => inspect(ref)}>Inspect passage</button>
       <a href={`/api/evidence/originals/${encodeURIComponent(ref.versionId)}`} title={`Download ${ref.versionId}`}>Original ({ref.versionId})</a>
     </div>)}</div>;
@@ -519,10 +522,11 @@ function SourceLinks({ refs, inspect, compact = false, previews = false }: { ref
 
 function PassageCard({ sourceRef, inspect }: { sourceRef: SourceRef; inspect: InspectPassage }) {
   const [expanded, setExpanded] = useState(false);
+  const lookup = useSourceLookup();
   return <Collapsible.Root className="passage-card" open={expanded} onOpenChange={setExpanded}>
     <div className="passage-card-heading">
       <div className="passage-card-meta">
-        <span className="token-pill">[{sourceRef.artifactId} · {sourceRef.passageId}]</span>
+        <span className="token-pill" title={`${sourceRef.caseId} / ${sourceRef.artifactId} · ${sourceRef.versionId} · ${sourceRef.passageId}`}>[{lookup.shortRefLabel(sourceRef)}]</span>
         <span className="record-id">{sourceRef.versionId}</span>
       </div>
       <div className="passage-card-actions">
@@ -565,13 +569,14 @@ function WithheldNote({ count }: { count: number }) {
 }
 
 function LeadCard({ lead, contrast = false, claims, inspect }: { lead: Lead; contrast?: boolean; claims: ClaimMap; inspect: InspectPassage }) {
+  const lookup = useSourceLookup();
   return (
     <article className={`lead-card${contrast ? " contrast-card" : ""}`}>
       <div className="card-heading">
-        <span className="record-id">Case {lead.caseId}</span>
+        <span className="record-id" title={lead.caseId}>Case {lookup.caseTitle(lead.caseId)}</span>
         <Badge tone={contrast ? "contrast" : lead.state}>{contrast ? "Contrast — not a recommendation" : leadStateLabel(lead.state)}</Badge>
       </div>
-      <StringList title="Related fictional artifacts" items={lead.usefulArtifactIds} />
+      <StringList title="Related fictional artifacts" items={lead.usefulArtifactIds.map((id) => lookup.artifactTitle({ caseId: lead.caseId, artifactId: id }))} />
       <ClaimGroup title={contrast ? "Checked contrast claims" : "Why this lead may be relevant"} ids={lead.reasonClaimIds} claims={claims} inspect={inspect} />
     </article>
   );
@@ -597,6 +602,7 @@ function ComparisonTable({ rows, claims, inspect }: { rows: ComparisonRow[]; cla
 type PreviousAssessment = Pick<JobView, "request" | "expiresAt" | "assessment">;
 
 function AssessmentLineage({ previous, current, inspect }: { previous: PreviousAssessment; current?: AssessmentResult; inspect: InspectPassage }) {
+  const lookup = useSourceLookup();
   if (!previous.assessment) return null;
   const changes = current ? dispositionChanges(previous.assessment, current) : [];
   const supportedChanges = changes.filter((change) => change.currentClaim !== null);
@@ -609,13 +615,13 @@ function AssessmentLineage({ previous, current, inspect }: { previous: PreviousA
     {current ? <><p>Previous conclusion: {label(visibleConclusion(previous.assessment, previousClaims))}. Current conclusion: {label(visibleConclusion(current, currentClaims))}.</p>
       <h4>Supported disposition changes</h4>
       {supportedChanges.length ? supportedChanges.map((change) => <article className="claim-card" key={`${change.caseId}/${change.artifactId}`}>
-        <h4>{change.caseId} / {change.artifactId}: {label(change.before)} → {label(change.after!)}</h4>
+        <h4 title={`${change.caseId} / ${change.artifactId}`}>{lookup.caseTitle(change.caseId)} / {lookup.artifactTitle(change)}: {label(change.before)} → {label(change.after!)}</h4>
         <p><strong>Previous:</strong> {change.previousClaim.text}</p><SourceLinks refs={change.previousClaim.sourceRefs} inspect={inspect} />
         <p><strong>Current:</strong> {change.currentClaim!.text}</p><SourceLinks refs={change.currentClaim!.sourceRefs} inspect={inspect} />
       </article>) : <p>No disposition change is established by two checked recommendations. Missing or withheld recommendations are not a supported change.</p>}
       {noLongerEstablished.length > 0 && <div className="notice notice-warning">
         <h4>Prior lead recommendations no longer established</h4>
-        <ul>{noLongerEstablished.map((change) => <li key={`${change.caseId}/${change.artifactId}`}>{change.caseId} / {change.artifactId}: previous {label(change.before)} → not established. The current recommendation is missing or withheld, not a supported replacement.</li>)}</ul>
+        <ul>{noLongerEstablished.map((change) => <li key={`${change.caseId}/${change.artifactId}`} title={`${change.caseId} / ${change.artifactId}`}>{lookup.caseTitle(change.caseId)} / {lookup.artifactTitle(change)}: previous {label(change.before)} → not established. The current recommendation is missing or withheld, not a supported replacement.</li>)}</ul>
       </div>}
       <p className="muted">These compare checked results, not a claim that clarification alone caused a change.</p>
     </> : <p>The recheck has not produced a checked result. The previous result below is historical, not the current recommendation.</p>}
@@ -627,7 +633,7 @@ function AssessmentLineage({ previous, current, inspect }: { previous: PreviousA
       {previous.assessment.leads.filter((lead) => claimsFor(lead.reasonClaimIds, previousClaims).length > 0).map((lead) => <LeadCard key={lead.caseId} lead={lead} claims={previousClaims} inspect={inspect} />)}
       {previous.assessment.contrasts.filter((lead) => claimsFor(lead.reasonClaimIds, previousClaims).length > 0).map((lead) => <LeadCard key={lead.caseId} lead={lead} contrast claims={previousClaims} inspect={inspect} />)}
       <h4>Previous availability and outcomes</h4>
-      <ul>{previous.assessment.cases.map((item) => <li key={item.caseId}>{item.caseId}: {label(item.availability)} · Outcome: {label(claimsFor(item.outcomeClaimIds, previousClaims).length ? item.outcome : "unknown")}</li>)}</ul>
+      <ul>{previous.assessment.cases.map((item) => <li key={item.caseId} title={item.caseId}>{lookup.caseTitle(item.caseId)}: {label(item.availability)} · Outcome: {label(claimsFor(item.outcomeClaimIds, previousClaims).length ? item.outcome : "unknown")}</li>)}</ul>
       <ComparisonTable rows={previous.assessment.comparisons} claims={previousClaims} inspect={inspect} />
       <ClaimGroup title="Previous checked claims" ids={previous.assessment.claims.map((claim) => claim.claimId)} claims={previousClaims} inspect={inspect} />
     </details>
@@ -635,12 +641,13 @@ function AssessmentLineage({ previous, current, inspect }: { previous: PreviousA
 }
 
 function CuratedCard({ record, inspect }: { record: KnowledgeCard; inspect: InspectPassage }) {
+  const lookup = useSourceLookup();
   return <article className="claim-card" id={record.recordId}>
     <div className="card-heading">
       <h3>{record.kind === "decision" ? "Decision" : "Lesson"}: {record.recordId}</h3>
       <Badge tone={record.basis}>{record.basis === "source_fact" ? "Recorded source facts" : "Curator interpretation"}</Badge>
     </div>
-    <p className="record-id">Fictional case {record.caseId} · Human reviewed by {record.reviewer} on {record.reviewedAt}</p>
+    <p className="record-id" title={record.caseId}>Fictional case {lookup.caseTitle(record.caseId)} · Human reviewed by {record.reviewer} on {record.reviewedAt}</p>
     {record.supersededById && <p className="notice notice-warning"><strong>Historical — superseded; not current advice.</strong>{" "}
       <a href={`?knowledge=${encodeURIComponent(record.supersededById)}`}>Inspect correction: {record.supersededById}</a></p>}
     {record.supersedesId && <p>Corrects <a href={`?knowledge=${encodeURIComponent(record.supersedesId)}`}>{record.supersedesId}</a>; the earlier record remains inspectable.</p>}
@@ -846,6 +853,7 @@ function SourceFilter({ title, value, options, onChange }: {
 }
 
 function SourcesPage() {
+  const lookup = useSourceLookup();
   const [sources, setSources] = useState<SourceCatalogEntry[] | null>(null);
   const [error, setError] = useState(false);
   const [indexStatus, setIndexStatus] = useState<Record<string, SourceIndexStatus> | null>(null);
@@ -984,7 +992,7 @@ function SourcesPage() {
                   <div><p className="eyebrow">{source.caseTitle}</p><h3>{passage.title}</h3></div>
                   <Badge>{label(passage.sourceKind)}</Badge>
                 </div>
-                <p className="record-id">Case {source.caseId} · Artifact {source.title} ({source.artifactId}) · Version {passage.versionId} · Passage {passage.passageId}</p>
+                <p className="record-id" title={`${source.caseId} / ${source.artifactId} · ${passage.versionId} · ${passage.passageId}`}>Case {source.caseTitle} · {source.title} · Version {passage.versionId} · {lookup.passageLabel(passage)}</p>
                 <blockquote className="semantic-result-excerpt">{passage.excerpt}</blockquote>
                 <div className="action-row"><button className="secondary-button" type="button" onClick={() => setPassageRef(passage)}>Inspect exact passage</button></div>
               </article>
@@ -996,13 +1004,14 @@ function SourcesPage() {
 }
 
 function CaseCard({ item, claims, inspect }: { item: CaseAssessment; claims: ClaimMap; inspect: InspectPassage }) {
+  const lookup = useSourceLookup();
   const outcomeHasSupport = claimsFor(item.outcomeClaimIds, claims).length > 0;
   return (
     <article className="case-card">
       <div className="card-heading">
         <div className="avatar-title-row">
           <AvatarCircle name={item.caseId} />
-          <span className="record-id">Case {item.caseId}</span>
+          <span className="record-id" title={item.caseId}>Case {lookup.caseTitle(item.caseId)}</span>
         </div>
         <div className="badge-row">
           <Badge tone={item.availability}>{label(item.availability === "partial" ? "partial_evidence" : item.availability)}</Badge>
@@ -1037,6 +1046,7 @@ function WorkCard({
   onChange: (next: WorkDraft) => void;
   inspect: InspectPassage;
 }) {
+  const lookup = useSourceLookup();
   const reviewRole = review?.role;
   const otherClaimIds = item.claimIds.filter((id) => id !== item.dispositionClaimId);
   const hasSupportedWorkClaim = claimsFor(item.claimIds, claims).length > 0;
@@ -1055,8 +1065,8 @@ function WorkCard({
         <div className="avatar-title-row">
           <AvatarCircle name={caseId} />
           <div>
-            <p className="eyebrow">Case {caseId}</p>
-            <h3>Artifact {item.artifactId}</h3>
+            <p className="eyebrow" title={caseId}>Case {lookup.caseTitle(caseId)}</p>
+            <h3 title={item.artifactId}>{lookup.artifactTitle({ caseId, artifactId: item.artifactId })}</h3>
           </div>
         </div>
         <div className="badge-row">
@@ -1123,9 +1133,9 @@ function WorkCard({
                       <Select.Popup className="version-select-popup">
                         <Select.List className="version-select-list">
                           {versions.map((versionId) => (
-                            <Select.Item className="version-select-item" key={versionId} value={versionId}>
+                            <Select.Item className="version-select-item" key={versionId} value={versionId} title={versionId}>
                               <Select.ItemIndicator className="version-select-indicator" aria-hidden="true">✓</Select.ItemIndicator>
-                              <Select.ItemText>{versionId}</Select.ItemText>
+                              <Select.ItemText>{lookup.entry(versionId)?.title ?? versionId}</Select.ItemText>
                             </Select.Item>
                           ))}
                         </Select.List>
@@ -1135,7 +1145,7 @@ function WorkCard({
                 </Select.Root>
               </div>
             )}
-            {versions.length === 1 && <p className="muted small">Retained version: <span className="token-pill">[{selectedVersion}]</span></p>}
+            {versions.length === 1 && <p className="muted small">Retained version: <span className="token-pill" title={selectedVersion}>[{lookup.entry(selectedVersion)?.title ?? selectedVersion}]</span></p>}
             <fieldset>
               <legend>Which original passages apply? <span className="required-star" aria-hidden="true">*</span></legend>
               {passageRefs.length === 0 ? <p className="muted">No passages are available for this retained version.</p> : passageRefs.map((ref) => (
@@ -1151,7 +1161,7 @@ function WorkCard({
                         onChange({ ...draft, versionId: selectedVersion, passageIds });
                       }}
                     />
-                    <span>Passage <span className="token-pill">[{ref.passageId}]</span></span>
+                    <span><span className="token-pill" title={ref.passageId}>[{lookup.passageLabel(ref)}]</span></span>
                   </label>
                   <button className="text-button" type="button" onClick={() => inspect(ref)}>Inspect</button>
                 </div>
@@ -1165,14 +1175,15 @@ function WorkCard({
 }
 
 function BriefCard({ item, claims, inspect }: { item: BriefItem; claims: ClaimMap; inspect: InspectPassage }) {
+  const lookup = useSourceLookup();
   return (
     <article className="brief-card">
       <div className="card-heading">
         <div className="avatar-title-row">
           <AvatarCircle name={item.caseId} />
           <div>
-            <p className="eyebrow">Case {item.caseId} · <span className="token-pill">[{item.versionId}]</span></p>
-            <h3>Artifact {item.artifactId}</h3>
+            <p className="eyebrow">Case <span title={item.caseId}>{lookup.caseTitle(item.caseId)}</span> · <span className="token-pill" title={item.versionId}>[{lookup.entry(item.versionId)?.title ?? item.versionId}]</span></p>
+            <h3 title={`${item.caseId} / ${item.artifactId}`}>{lookup.artifactTitle(item)}</h3>
           </div>
         </div>
         <Badge tone={item.disposition}>{label(item.disposition)}</Badge>
@@ -1305,7 +1316,7 @@ function EvidencePassage({ sourceRef, preview = false, plainLanguage = false }: 
           <blockquote>{passage.excerpt}</blockquote>
           {Object.keys(passage.location).length > 0 && (
             <dl className="location-list">
-              {Object.entries(passage.location).map(([key, value]) => <div key={key}><dt>{key.replace(/([a-z])([A-Z])/g, "$1 $2")}</dt><dd>{Array.isArray(value) ? value.join(", ") : value === null ? "Not stated" : String(value)}</dd></div>)}
+              {locationEntries(passage.location).map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
             </dl>
           )}
           <div className="source-links"><a href={`/api/evidence/originals/${encodeURIComponent(passage.versionId)}`}>{plainLanguage ? "Download original" : "Download exact fictional original"}</a></div>
@@ -1320,6 +1331,7 @@ function EvidenceWorkspace({ sourceRef, onInspect, children }: {
   onInspect: (ref: SourceRef | null) => void;
   children: ReactNode;
 }) {
+  const lookup = useSourceLookup();
   const [desktop, setDesktop] = useState(() => window.matchMedia("(min-width: 1280px)").matches);
   const pane = useRef<HTMLElement>(null);
   const open = sourceRef !== null;
@@ -1352,7 +1364,7 @@ function EvidenceWorkspace({ sourceRef, onInspect, children }: {
   }, [sourceRef, open, desktop]);
   const content = sourceRef && <>
     <p className="field-hint">Inspecting a source does not select work or establish its applicability to this request.</p>
-    <p className="record-id">Case {sourceRef.caseId} · Artifact {sourceRef.artifactId} · Retained version {sourceRef.versionId} · Passage {sourceRef.passageId}</p>
+    <p className="record-id" title={`${sourceRef.caseId} / ${sourceRef.artifactId} · ${sourceRef.versionId} · ${sourceRef.passageId}`}>Case {lookup.caseTitle(sourceRef.caseId)} · Artifact {lookup.artifactTitle(sourceRef)} · Retained version {sourceRef.versionId} · {lookup.passageLabel(sourceRef)}</p>
     <EvidencePassage key={JSON.stringify(sourceRef)} sourceRef={sourceRef} />
   </>;
   return <div className="evidence-workspace" data-inspecting={open && desktop ? "" : undefined}>
@@ -1428,6 +1440,7 @@ function TemplatePicker({ onChoose }: { onChoose: (request: string) => void }) {
 }
 
 function App({ active }: { active: boolean }) {
+  const lookup = useSourceLookup();
   const [step, setStep] = useState(1);
   const [request, setRequest] = useState("");
   const uploads = usePrivateUploads();
@@ -2142,7 +2155,7 @@ function App({ active }: { active: boolean }) {
                 {assessment.nextActions.length > 0 && <section className="content-section" aria-label="Checked next actions">
                   <div className="section-heading"><div><p className="eyebrow">Action Required</p><h3>What to verify next</h3></div></div>
                   <div className="card-grid">{assessment.nextActions.map((action) => <article className="action-card" key={action.claimId}>
-                    <div className="avatar-title-row"><AvatarCircle name={action.caseId} /><h4>{action.caseId} / {action.artifactId}</h4></div>
+                    <div className="avatar-title-row"><AvatarCircle name={action.caseId} /><h4 title={`${action.caseId} / ${action.artifactId}`}>{lookup.caseTitle(action.caseId)} / {lookup.artifactTitle(action)}</h4></div>
                     <ClaimCard claim={assessmentClaims.get(action.claimId)!} inspect={setPassageRef} />
                   </article>)}</div>
                 </section>}
@@ -2151,11 +2164,11 @@ function App({ active }: { active: boolean }) {
                   {checkedLeads.length === 0 ? <p className="empty-state">No supported checked leads were returned.</p> : checkedLeads.slice(0, 3).map((lead) => <div className="lead-bundle" key={lead.caseId}>
                     <LeadCard lead={lead} claims={assessmentClaims} inspect={setPassageRef} />
                     <ComparisonTable rows={assessment.comparisons.filter((row) => row.caseId === lead.caseId)} claims={assessmentClaims} inspect={setPassageRef} />
-                    <section className="checked-source-cards" aria-label={`Checked source artifacts for ${lead.caseId}`}>
+                    <section className="checked-source-cards" aria-label={`Checked source artifacts for ${lookup.caseTitle(lead.caseId)}`}>
                       <h4>Checked source artifacts</h4>
-                      <div className="card-grid">{workChoices.filter((work) => work.caseId === lead.caseId && lead.usefulArtifactIds.includes(work.item.artifactId) && work.sourceRefs.length > 0).map(({ item, sourceRefs, key }) => <article className="checked-source-card" key={key}>
+                      <div className="card-grid">{workChoices.filter((work) => work.caseId === lead.caseId && lead.usefulArtifactIds.includes(work.item.artifactId) && work.sourceRefs.length > 0).map(({ caseId, item, sourceRefs, key }) => <article className="checked-source-card" key={key}>
                         <div className="card-heading">
-                          <div className="avatar-title-row"><AvatarCircle name={item.artifactId} /><h4>{item.artifactId}</h4></div>
+                          <div className="avatar-title-row"><AvatarCircle name={item.artifactId} /><h4 title={item.artifactId}>{lookup.artifactTitle({ caseId, artifactId: item.artifactId })}</h4></div>
                           <div className="badge-row">
                             <Badge tone="fictional">Fictional source</Badge>
                             {item.disposition && <Badge tone={item.disposition}>{label(item.disposition)}</Badge>}
@@ -2183,7 +2196,7 @@ function App({ active }: { active: boolean }) {
                   <summary><span>Applicability not established</span><Badge>{`${unrankedComparisons.length}`}</Badge></summary>
                   <div className="disclosure-body">
                     <p className="field-hint">Checked conflicts or unknowns explaining why a case is not a recommended starting lead.</p>
-                    {unrankedComparisons.map(([caseId, rows]) => <div key={caseId}><h4>{caseId}</h4><ComparisonTable rows={rows} claims={assessmentClaims} inspect={setPassageRef} /></div>)}
+                    {unrankedComparisons.map(([caseId, rows]) => <div key={caseId}><h4 title={caseId}>{lookup.caseTitle(caseId)}</h4><ComparisonTable rows={rows} claims={assessmentClaims} inspect={setPassageRef} /></div>)}
                   </div>
                 </details>}
                 </Tabs.Panel>
