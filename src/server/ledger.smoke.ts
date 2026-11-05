@@ -112,7 +112,7 @@ async function verify(connectionString: string, expected: unknown): Promise<void
     assert.equal(providerRequests, 2, "Replay must not add to the two synthetic provider requests");
     const repairEnvironment = repairEnv(connectionString);
     assert.equal(await runPaidStage(repairEnvironment, repairParams, 1, "assessment_draft", repairPrompt), originalRepairAttemptId);
-    assert.equal(await runPaidStage(repairEnvironment, repairParams, 32, "assessment_draft", repairPrompt), cachedRepairAttemptId);
+    assert.equal(await runPaidStage(repairEnvironment, repairParams, 40, "assessment_draft", repairPrompt), cachedRepairAttemptId);
     assert.equal(await claimJobRepair(repairEnvironment, repairParams, originalRepairAttemptId, null, durableRepairPlan), "claimed");
     assert.equal(repairProviderRequests, 2, "Restart and duplicate claim cannot repeat either repair dispatch");
     assert.deepEqual(await ledgerSnapshot(pool), snapshot, "Rejected replay must not mutate accounting");
@@ -301,9 +301,9 @@ try {
         "Concurrent claims must grow the original hold exactly once");
       assert.equal((await pool.query("SELECT count(*)::int AS count FROM job_repairs WHERE job_id=$1", [repairJobId])).rows[0].count, 1);
       await assert.rejects(runPaidStage({ ...repairEnvironment, MODEL_BASE_URL: "http://localhost:1/different" }, repairParams,
-        32, "assessment_draft", repairPrompt), { code: "REPAIR_DISPATCH_NOT_ALLOWED" });
+        40, "assessment_draft", repairPrompt), { code: "REPAIR_DISPATCH_NOT_ALLOWED" });
       assert.equal(repairProviderRequests, 1, "Profile drift cannot dispatch a repair");
-      cachedRepairAttemptId = await runPaidStage(repairEnvironment, repairParams, 32, "assessment_draft", repairPrompt);
+      cachedRepairAttemptId = await runPaidStage(repairEnvironment, repairParams, 40, "assessment_draft", repairPrompt);
       const repaired = await loadStageAttempt(repairEnvironment, cachedRepairAttemptId);
       assert.equal(repaired.state, "complete");
       assert.deepEqual(repaired.rawOutput, repairedLedgerDraft);
@@ -382,7 +382,7 @@ try {
       const invalidId = await runPaidStage(expiryEnv, lateParams, 1, "assessment_draft", repairPrompt);
       const plan = schemaRepairPlan((await loadStageAttempt(expiryEnv, invalidId)).issues);
       assert.equal(await claimJobRepair(expiryEnv, lateParams, invalidId, null, plan), "claimed");
-      await assert.rejects(runPaidStage(expiryEnv, lateParams, 32, "assessment_draft", repairPrompt),
+      await assert.rejects(runPaidStage(expiryEnv, lateParams, 40, "assessment_draft", repairPrompt),
         (error: unknown) => error instanceof ReconciliationRequired);
       await expireJobContent(expiryEnv);
       const rows = (await expiryPool.query(

@@ -7,7 +7,7 @@ import { loadCorpus, type CorpusSnapshot } from "./corpus.ts";
 import {
   claimJobRepair, loadStageAttempt, runPaidStage, ReconciliationRequired, phaseCallScheme,
   ASSESSMENT_REQUEST_PARSE, CASE_DRAFT_BASE, ASSESSMENT_SYNTHESIS,
-  CASE_REVIEW_BASE, ASSESSMENT_REVIEW,
+  CASE_REVIEW_BASE, ASSESSMENT_REVIEW, RETRY_SLOT_OFFSET,
   BRIEF_ITEM_DRAFT_BASE, BRIEF_ITEM_REVIEW_BASE, BRIEF_SYNTHESIS_REVIEW,
   type ModelCallIndex, type PhaseCallScheme,
 } from "./calls.ts";
@@ -224,9 +224,124 @@ interface SubstageDraft {
   wire: unknown;
 }
 
-// One draft substage call plus its bounded same-stage re-dispatch when the
-// billed response lands schema-invalid. Returns the provider wire (raw output,
-// or the expanded repair patch) for server-side composition.
+type LoadedStageAttempt = Awaited<ReturnType<typeof loadStageAttempt>>;
+
+interface SubstageOutcome {
+  // The attempt whose output should be consumed (base call or its retry).
+  attemptId: string;
+  attempt: LoadedStageAttempt;
+  // The attempt the formal repair patches when the outcome is invalid: the
+  // invalid base attempt when one exists, otherwise the invalid retry.
+  repairTarget: { attemptId: string; attempt: LoadedStageAttempt } | null;
+}
+
+// Certain terminal output defects that are nondeterministic across a fresh
+// dispatch; repair-admission, spend-guard and dispatch failures are excluded.
+const RETRYABLE_SUBSTAGE_FAILURES = new Set([
+  "MODEL_OUTPUT_TOKEN_LIMIT",
+  "MODEL_OUTPUT_INCOMPLETE_OR_REFUSED",
+  "MODEL_OUTPUT_NOT_STOPPED",
+  "MODEL_OUTPUT_CONTENT_MISSING",
+  "MODEL_OUTPUT_CHOICE_MISSING",
+]);
+
+// Dispatches one substage call and, when the billed response lands invalid or
+// fails with a certain nondeterministic output defect, one bounded re-dispatch
+// at the deterministic retry slot (callIndex + RETRY_SLOT_OFFSET). The single
+// formal repair is only reached through the returned repairTarget.
+async function dispatchSubstage(
+  env: Env,
+  params: WorkflowParams,
+  step: WorkflowStep,
+  name: string,
+  callIndex: ModelCallIndex,
+  stage: ModelStage,
+  prompt: StagePrompt,
+  scheme: PhaseCallScheme,
+): Promise<SubstageOutcome> {
+  const run = async (index: ModelCallIndex, stepName: string) => {
+    const attemptId = await paidStep(env, params, step, stepName, index, stage, prompt, scheme);
+    return { attemptId, attempt: await loadStageAttempt(env, attemptId) };
+  };
+  let base: { attemptId: string; attempt: LoadedStageAttempt } | null = null;
+  try {
+    base = await run(callIndex, name);
+    if (base.attempt.state !== "invalid") {
+      if (base.attempt.output === null) throw new Error("SUBSTAGE_OUTPUT_UNAVAILABLE");
+      return { attemptId: base.attemptId, attempt: base.attempt, repairTarget: null };
+    }
+  } catch (error) {
+    if (!(error instanceof ModelCallError) || error.uncertain || !RETRYABLE_SUBSTAGE_FAILURES.has(error.code)) throw error;
+  }
+  let retry: { attemptId: string; attempt: LoadedStageAttempt } | null = null;
+  let retryError: unknown = null;
+  try {
+    retry = await run(callIndex + RETRY_SLOT_OFFSET, `${name}-retry`);
+  } catch (error) {
+    if (!(error instanceof ModelCallError) || error.uncertain) throw error;
+    retryError = error;
+  }
+  if (retry && retry.attempt.state !== "invalid" && retry.attempt.output !== null) {
+    return { attemptId: retry.attemptId, attempt: retry.attempt, repairTarget: base };
+  }
+  if (base !== null) return { attemptId: base.attemptId, attempt: base.attempt, repairTarget: base };
+  if (retry !== null) return { attemptId: retry.attemptId, attempt: retry.attempt, repairTarget: retry };
+  throw retryError;
+}
+
+// The bounded same-stage repair admitted when a substage lands invalid: the
+// phase's one job_repair is spent here, patching the failed attempt's raw
+// output. Runs only after every parallel sibling has settled, so repair
+// admission never sees an in-flight attempt.
+async function repairSubstage(
+  env: Env,
+  params: WorkflowParams,
+  step: WorkflowStep,
+  corpus: CorpusSnapshot,
+  callIndex: ModelCallIndex,
+  stage: ModelStage,
+  prompt: StagePrompt,
+  scheme: PhaseCallScheme,
+  outcome: SubstageOutcome,
+): Promise<SubstageDraft> {
+  const target = outcome.repairTarget;
+  if (target === null) throw new ModelCallError("REPAIR_NOT_ACTIONABLE", null, false);
+  const plan = schemaRepairPlan(target.attempt.issues, target.attempt.rawOutput);
+  requireEvidenceForRepair(corpus);
+  await admitRepair(env, params, step, `${params.phase}-substage-repair-admission-${callIndex}`, target.attemptId, null, plan);
+  const repairAttemptId = await paidStep(
+    env, params, step, `${params.phase}-substage-repair-draft`, scheme.repairDraftIndex, stage,
+    repairPrompt(prompt, target.attempt.rawOutput, plan), scheme,
+  );
+  const repaired = await loadStageAttempt(env, repairAttemptId);
+  if (repaired.usage.reportedCostUsd === null) throw new ReconciliationRequired(repairAttemptId);
+  if (repaired.state === "invalid" || repaired.output === null) throw new ModelCallError("REPAIR_REJECTED", null, false);
+  const wire = expandRepairPatch(prompt, target.attempt.rawOutput, plan, repaired.rawOutput);
+  assertRepairScope(target.attempt.rawOutput, wire, plan);
+  return { attemptId: target.attemptId, output: repaired.output, wire };
+}
+
+// Resolves a settled substage outcome into its draft: the bounded repair when
+// invalid, otherwise the produced output/wire.
+async function settleSubstage(
+  env: Env,
+  params: WorkflowParams,
+  step: WorkflowStep,
+  corpus: CorpusSnapshot,
+  callIndex: ModelCallIndex,
+  stage: ModelStage,
+  prompt: StagePrompt,
+  scheme: PhaseCallScheme,
+  outcome: SubstageOutcome,
+): Promise<SubstageDraft> {
+  if (outcome.attempt.state === "invalid") {
+    return repairSubstage(env, params, step, corpus, callIndex, stage, prompt, scheme, outcome);
+  }
+  if (outcome.attempt.output === null) throw new Error("SUBSTAGE_OUTPUT_UNAVAILABLE");
+  return { attemptId: outcome.attemptId, output: outcome.attempt.output, wire: outcome.attempt.rawOutput };
+}
+
+// Sequential convenience wrapper for singleton substages.
 async function substageCall(
   env: Env,
   params: WorkflowParams,
@@ -238,25 +353,8 @@ async function substageCall(
   prompt: StagePrompt,
   scheme: PhaseCallScheme,
 ): Promise<SubstageDraft> {
-  const attemptId = await paidStep(env, params, step, name, callIndex, stage, prompt, scheme);
-  const attempt = await loadStageAttempt(env, attemptId);
-  if (attempt.state !== "invalid") {
-    if (attempt.output === null) throw new Error("SUBSTAGE_OUTPUT_UNAVAILABLE");
-    return { attemptId, output: attempt.output, wire: attempt.rawOutput };
-  }
-  const plan = schemaRepairPlan(attempt.issues, attempt.rawOutput);
-  requireEvidenceForRepair(corpus);
-  await admitRepair(env, params, step, `${params.phase}-substage-repair-admission-${callIndex}`, attemptId, null, plan);
-  const repairAttemptId = await paidStep(
-    env, params, step, `${params.phase}-substage-repair-draft`, scheme.repairDraftIndex, stage,
-    repairPrompt(prompt, attempt.rawOutput, plan), scheme,
-  );
-  const repaired = await loadStageAttempt(env, repairAttemptId);
-  if (repaired.usage.reportedCostUsd === null) throw new ReconciliationRequired(repairAttemptId);
-  if (repaired.state === "invalid" || repaired.output === null) throw new ModelCallError("REPAIR_REJECTED", null, false);
-  const wire = expandRepairPatch(prompt, attempt.rawOutput, plan, repaired.rawOutput);
-  assertRepairScope(attempt.rawOutput, wire, plan);
-  return { attemptId, output: repaired.output, wire };
+  const outcome = await dispatchSubstage(env, params, step, name, callIndex, stage, prompt, scheme);
+  return settleSubstage(env, params, step, corpus, callIndex, stage, prompt, scheme, outcome);
 }
 
 // The assessment draft is decomposed into request_parse, one case_draft per
@@ -291,11 +389,19 @@ async function checkedAssessmentPhase(
     ASSESSMENT_REQUEST_PARSE, "request_parse", assessmentRequestParsePrompt(request), scheme,
   );
   const parsedRequest = requestParse.output as RequestParseOutput;
+  // Independent per-case calls dispatch in parallel; allSettled waits for every
+  // sibling so no attempt is left in-flight when a failure propagates, and the
+  // formal repair loop below runs once every row is resolved.
+  const caseDraftSettled = await Promise.allSettled(sources.map((source, index) => dispatchSubstage(
+    env, params, step, `${params.phase}-case-${index}`, CASE_DRAFT_BASE + index, "case_draft",
+    assessmentCaseDraftPrompt(request, context[index], source, parsedRequest), scheme,
+  )));
   const cases: SubstageDraft[] = [];
-  for (const [index, source] of sources.entries()) {
-    cases.push(await substageCall(
-      env, params, step, corpus, `${params.phase}-case-${index}`, CASE_DRAFT_BASE + index, "case_draft",
-      assessmentCaseDraftPrompt(request, context[index], source, parsedRequest), scheme,
+  for (const [index, settled] of caseDraftSettled.entries()) {
+    if (settled.status === "rejected") throw settled.reason;
+    cases.push(await settleSubstage(
+      env, params, step, corpus, CASE_DRAFT_BASE + index, "case_draft",
+      assessmentCaseDraftPrompt(request, context[index], sources[index], parsedRequest), scheme, settled.value,
     ));
   }
   const synthesis = await substageCall(
@@ -349,7 +455,7 @@ async function checkedAssessmentPhase(
       await setStage(env, params, "support_review");
       let reviewOutput: StageOutput;
       if (repaired) {
-        // The post-repair review re-runs monolithically at the fixed 33 slot:
+        // The post-repair review re-runs monolithically at the fixed 41 slot:
         // the earlier substage indexes already hold cached rows for the
         // pre-repair draft and cannot re-dispatch against the repaired one.
         reviewAttemptId = await paidStep(
@@ -364,14 +470,19 @@ async function checkedAssessmentPhase(
         const targets = reviewPrompt.reviewTargets!;
         const partition = assessmentReviewTargetPartition(draft, targets);
         const reviewContext = modelCorpus(corpus);
-        const caseReviews: SubstageDraft[] = [];
-        for (const [index, caseItem] of draft.cases.entries()) {
+        const caseReviewPrompts = draft.cases.map((caseItem, index) => {
           const caseContext = reviewContext.find((item) => item.caseId === caseItem.caseId);
           if (!caseContext) throw new Error("ASSESSMENT_REVIEW_COMPOSITION_INVALID");
-          caseReviews.push(await substageCall(
-            env, params, step, corpus, `${params.phase}-case-review-${index}`,
-            CASE_REVIEW_BASE + index, "case_review",
-            assessmentCaseReviewPrompt(request, corpus, caseContext, draft, index, partition.caseClaimIds[index]), scheme,
+          return assessmentCaseReviewPrompt(request, corpus, caseContext, draft, index, partition.caseClaimIds[index]);
+        });
+        const caseReviewSettled = await Promise.allSettled(caseReviewPrompts.map((prompt, index) => dispatchSubstage(
+          env, params, step, `${params.phase}-case-review-${index}`, CASE_REVIEW_BASE + index, "case_review", prompt, scheme,
+        )));
+        const caseReviews: SubstageDraft[] = [];
+        for (const [index, settled] of caseReviewSettled.entries()) {
+          if (settled.status === "rejected") throw settled.reason;
+          caseReviews.push(await settleSubstage(
+            env, params, step, corpus, CASE_REVIEW_BASE + index, "case_review", caseReviewPrompts[index], scheme, settled.value,
           ));
         }
         // The synthesis review is the recorded review attempt: it sits at
@@ -418,10 +529,10 @@ async function checkedAssessmentPhase(
 
 // The brief draft is decomposed into per-chunk item drafts and the review into
 // per-chunk item reviews plus one synthesis review owning requestRoles. A
-// literal per-selection split cannot fit the 1-31 base window below the fixed
-// 32/33 repair slots (up to 32 selections would need 65 calls), so selections
-// are chunked deterministically in order — bounded output per call and at most
-// 17 base calls. The last item-draft attempt is the repair trigger because the
+// literal per-selection split cannot fit the base-plus-retry window below the
+// fixed 40/41 repair slots (up to 32 selections would need 65 calls), so
+// selections are chunked deterministically in order — bounded output per call
+// and at most 17 base calls. The last item-draft attempt is the repair trigger because the
 // composed wire has no single producing attempt; the synthesis review is the
 // recorded review attempt (it sits at maxBaseIndex).
 const BRIEF_CHUNK_SIZE = 4;
@@ -451,12 +562,15 @@ async function checkedBriefPhase(
   }
   if (chunks.length * 2 + 1 > scheme.maxBaseIndex) throw new Error("BRIEF_SUBSTAGE_INDEX_EXHAUSTED");
   await setStage(env, params, "drafting");
+  const itemDraftPrompts = chunks.map((chunk) => briefItemDraftPrompt(request, selections, chunk, corpus, assessment));
+  const itemDraftSettled = await Promise.allSettled(itemDraftPrompts.map((prompt, index) => dispatchSubstage(
+    env, params, step, `${params.phase}-item-draft-${index}`, BRIEF_ITEM_DRAFT_BASE + index, "brief_item_draft", prompt, scheme,
+  )));
   const itemDrafts: SubstageDraft[] = [];
-  for (const [index, chunk] of chunks.entries()) {
-    itemDrafts.push(await substageCall(
-      env, params, step, corpus, `${params.phase}-item-draft-${index}`,
-      BRIEF_ITEM_DRAFT_BASE + index, "brief_item_draft",
-      briefItemDraftPrompt(request, selections, chunk, corpus, assessment), scheme,
+  for (const [index, settled] of itemDraftSettled.entries()) {
+    if (settled.status === "rejected") throw settled.reason;
+    itemDrafts.push(await settleSubstage(
+      env, params, step, corpus, BRIEF_ITEM_DRAFT_BASE + index, "brief_item_draft", itemDraftPrompts[index], scheme, settled.value,
     ));
   }
   let composedWire: unknown = composeBriefDraftWire(selections, itemDrafts.map((item) => item.wire));
@@ -499,7 +613,7 @@ async function checkedBriefPhase(
       await setStage(env, params, "support_review");
       let reviewOutput: StageOutput;
       if (repaired) {
-        // Post-repair review re-runs monolithically at the fixed 33 slot, like
+        // Post-repair review re-runs monolithically at the fixed 41 slot, like
         // the assessment: substage indexes already hold cached pre-repair rows.
         reviewAttemptId = await paidStep(
           env, params, step, `${params.phase}-repair-support-review`,
@@ -512,12 +626,16 @@ async function checkedBriefPhase(
       } else {
         const targets = reviewPrompt.reviewTargets!;
         const partition = briefReviewClaimPartition(draft, targets, chunks);
+        const itemReviewPrompts = chunks.map((chunk, index) =>
+          briefItemReviewPrompt(request, selections, chunk, corpus, assessment, draft, partition.itemClaimIds[index]));
+        const itemReviewSettled = await Promise.allSettled(itemReviewPrompts.map((prompt, index) => dispatchSubstage(
+          env, params, step, `${params.phase}-item-review-${index}`, BRIEF_ITEM_REVIEW_BASE + index, "brief_item_review", prompt, scheme,
+        )));
         const itemReviews: SubstageDraft[] = [];
-        for (const [index, chunk] of chunks.entries()) {
-          itemReviews.push(await substageCall(
-            env, params, step, corpus, `${params.phase}-item-review-${index}`,
-            BRIEF_ITEM_REVIEW_BASE + index, "brief_item_review",
-            briefItemReviewPrompt(request, selections, chunk, corpus, assessment, draft, partition.itemClaimIds[index]), scheme,
+        for (const [index, settled] of itemReviewSettled.entries()) {
+          if (settled.status === "rejected") throw settled.reason;
+          itemReviews.push(await settleSubstage(
+            env, params, step, corpus, BRIEF_ITEM_REVIEW_BASE + index, "brief_item_review", itemReviewPrompts[index], scheme, settled.value,
           ));
         }
         // The synthesis review (requestRoles only) is the recorded review

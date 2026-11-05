@@ -294,7 +294,7 @@ export async function callModel(env: Env, stage: ModelStage, prompt: StagePrompt
           only: [openRouterRoute], order: [openRouterRoute],
           allow_fallbacks: false, require_parameters: true,
         },
-        reasoning: { effort: "none" },
+        reasoning: { effort: "low" },
         tools: [],
         tool_choice: "none",
         plugins: [],

@@ -11,23 +11,28 @@ export type ModelCallIndex = number;
 // Call-index scheme per phase. The assessment decomposes into request_parse,
 // one case_draft and case_review per corpus case, plus synthesis draft/review
 // calls; the brief decomposes into per-chunk item drafts and reviews plus a
-// synthesis review. Indexes 20-31 stay unassigned; repair re-dispatch and the
-// post-repair review re-run share the fixed high slots 32/33.
+// synthesis review. Each base call owns a deterministic retry slot at
+// callIndex + RETRY_SLOT_OFFSET (indexes 20-39); repair re-dispatch and the
+// post-repair review re-run share the fixed high slots 40/41.
 export const ASSESSMENT_REQUEST_PARSE = 1;
 export const CASE_DRAFT_BASE = 2;
 export const ASSESSMENT_SYNTHESIS = 10;
 export const CASE_REVIEW_BASE = 11;
 export const ASSESSMENT_REVIEW = 19;
-export const ASSESSMENT_REPAIR = 32;
-export const ASSESSMENT_REPAIR_REVIEW = 33;
+export const ASSESSMENT_REPAIR = 40;
+export const ASSESSMENT_REPAIR_REVIEW = 41;
 export const BRIEF_ITEM_DRAFT_BASE = 1;
 export const BRIEF_ITEM_REVIEW_BASE = 9;
 export const BRIEF_SYNTHESIS_REVIEW = 17;
-export const BRIEF_REPAIR_DRAFT = 32;
-export const BRIEF_REPAIR_REVIEW = 33;
+export const BRIEF_REPAIR_DRAFT = 40;
+export const BRIEF_REPAIR_REVIEW = 41;
+// A base call at index i may re-dispatch once at i + RETRY_SLOT_OFFSET. The
+// offset keeps every retry slot below the repair indexes for both schemes.
+export const RETRY_SLOT_OFFSET = 20;
 
 export interface PhaseCallScheme {
-  // Base calls occupy 1..maxBaseIndex; anything above is a repair slot.
+  // Base calls occupy 1..maxBaseIndex; each base call owns a retry slot at
+  // callIndex + RETRY_SLOT_OFFSET; repair dispatches sit above that.
   // maxBaseIndex is the synthesis review, the recorded "review" attempt.
   maxBaseIndex: ModelCallIndex;
   repairDraftIndex: ModelCallIndex;
@@ -57,6 +62,24 @@ export function phaseCallScheme(phase: WorkflowParams["phase"]): PhaseCallScheme
 
 function isRepairIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
   return callIndex === scheme.repairDraftIndex || callIndex === scheme.repairReviewIndex;
+}
+
+// The retry slot belonging to base call i is i + RETRY_SLOT_OFFSET. Only base
+// indexes map onto retry slots, so retry indexes can never alias base calls
+// or the repair indexes above them.
+export function isRetryIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
+  const base = callIndex - RETRY_SLOT_OFFSET;
+  return base >= 1 && base <= scheme.maxBaseIndex;
+}
+
+function isBaseOrRetryIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
+  return (callIndex >= 1 && callIndex <= scheme.maxBaseIndex) || isRetryIndex(callIndex, scheme);
+}
+
+// The recorded review attempt is the maxBaseIndex call or — when that call
+// needed its retry — the deterministic retry slot belonging to it.
+function isReviewTriggerIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
+  return callIndex === scheme.maxBaseIndex || callIndex === scheme.maxBaseIndex + RETRY_SLOT_OFFSET;
 }
 
 interface BegunAttempt {
@@ -113,7 +136,7 @@ async function beginAttempt(
   scheme: PhaseCallScheme = phaseCallScheme(params.phase),
 ): Promise<BegunAttempt> {
   const repair = isRepairIndex(callIndex, scheme);
-  if (!Number.isInteger(callIndex) || callIndex < 1 || (callIndex > scheme.maxBaseIndex && !repair)) {
+  if (!Number.isInteger(callIndex) || (!repair && !isBaseOrRetryIndex(callIndex, scheme))) {
     throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
   }
   if (repair) {
@@ -213,13 +236,13 @@ async function beginAttempt(
     if (attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index > callIndex)
       || previous.some((item) => item.state !== "complete" && item.state !== "invalid")
       || !record || !trigger || trigger.reservation_id !== params.attemptId
-      || trigger.phase !== params.phase || trigger.call_index < 1 || trigger.call_index > scheme.maxBaseIndex
+      || trigger.phase !== params.phase || !isBaseOrRetryIndex(trigger.call_index, scheme)
       || trigger.requested_model !== config.model
       || trigger.model_profile_sha256 !== profileHash
       || (record.review_attempt_id === null
         ? attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index === scheme.maxBaseIndex && item.id !== trigger.id)
         : !triggerReview || triggerReview.reservation_id !== params.attemptId
-          || triggerReview.phase !== params.phase || triggerReview.call_index !== scheme.maxBaseIndex || triggerReview.state !== "complete")) {
+          || triggerReview.phase !== params.phase || !isReviewTriggerIndex(triggerReview.call_index, scheme) || triggerReview.state !== "complete")) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
     if (callIndex === scheme.repairReviewIndex && (!repairDraft || repairDraft.state !== "complete"
@@ -450,14 +473,14 @@ export async function claimJobRepair(
       item.state === "prepared" || item.state === "dispatching" || item.state === "uncertain" || knownCostMicroUsd(item.usage) === null);
     if (unresolved) throw new ReconciliationRequired(unresolved.id);
     const scheme = phaseCallScheme(params.phase);
-    if (attempts.rows.some((item) => item.call_index > scheme.maxBaseIndex
+    if (attempts.rows.some((item) => isRepairIndex(item.call_index, scheme)
       || (item.state !== "complete" && item.state !== "invalid"))
       || !draft || draft.reservation_id !== params.attemptId || draft.phase !== params.phase
-      || draft.call_index < 1 || draft.call_index > scheme.maxBaseIndex
+      || !isBaseOrRetryIndex(draft.call_index, scheme)
       || (draft.state !== "complete" && draft.state !== "invalid")
       || draft.model_profile_sha256 !== modelProfileHash(modelConfig(env))
       || (reviewAttemptId !== null && (!review || review.reservation_id !== params.attemptId
-        || review.phase !== params.phase || review.call_index !== scheme.maxBaseIndex || review.state !== "complete"))
+        || review.phase !== params.phase || !isReviewTriggerIndex(review.call_index, scheme) || review.state !== "complete"))
       || (review != null && review.model_profile_sha256 !== draft.model_profile_sha256)
       || (reviewAttemptId === null && attempts.rows.some((item) => item.reservation_id === params.attemptId
         && item.call_index === scheme.maxBaseIndex && item.id !== draftAttemptId))) {
