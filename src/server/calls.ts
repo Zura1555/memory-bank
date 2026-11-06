@@ -464,12 +464,17 @@ export async function claimJobRepair(
        FROM job_repairs WHERE job_id = $1 ORDER BY created_at FOR UPDATE`,
       [params.jobId],
     );
-    const matched = existing.rows.findIndex((row) =>
-      row.reservation_id === params.attemptId && row.phase === params.phase
+    // The bound is two repairs per phase reservation; the pair index selects
+    // the record's dispatch slots, so it must count records of this
+    // reservation only — a repair claimed by the other phase does not consume
+    // this phase's slots.
+    const reservationRows = existing.rows.filter((row) => row.reservation_id === params.attemptId);
+    const matched = reservationRows.findIndex((row) =>
+      row.phase === params.phase
       && row.draft_attempt_id === draftAttemptId && row.review_attempt_id === reviewAttemptId
       && row.plan_json !== null && stableJson(row.plan_json) === stableJson(plan));
     if (matched >= 0) return { outcome: "claimed", pair: matched };
-    if (existing.rows.length >= 2) return { outcome: "exhausted" };
+    if (reservationRows.length >= 2) return { outcome: "exhausted" };
     const reservation = reservationResult.rows[0];
     const job = jobResult.rows[0];
     if (control.rows[0]?.active_attempt_id !== params.attemptId || !job
@@ -501,14 +506,15 @@ export async function claimJobRepair(
       item.state === "prepared" || item.state === "dispatching" || item.state === "uncertain" || knownCostMicroUsd(item.usage) === null);
     if (unresolved) throw new ReconciliationRequired(unresolved.id);
     const scheme = phaseCallScheme(params.phase);
-    if (attempts.rows.filter((item) => isRepairDraftIndex(item.call_index, scheme)).length > existing.rows.length
+    if (attempts.rows.filter((item) => item.reservation_id === params.attemptId
+      && isRepairDraftIndex(item.call_index, scheme)).length > reservationRows.length
       || attempts.rows.some((item) => item.state !== "complete" && item.state !== "invalid")
       || !draft || draft.reservation_id !== params.attemptId || draft.phase !== params.phase
       || !isBaseOrRetryIndex(draft.call_index, scheme)
       || (draft.state !== "complete" && draft.state !== "invalid")
       || draft.model_profile_sha256 !== modelProfileHash(modelConfig(env))
       || (reviewAttemptId !== null && (!review || review.reservation_id !== params.attemptId
-        || review.phase !== params.phase || !isReviewTriggerIndex(review.call_index, scheme, existing.rows.length) || review.state !== "complete"))
+        || review.phase !== params.phase || !isReviewTriggerIndex(review.call_index, scheme, reservationRows.length) || review.state !== "complete"))
       || (review != null && review.model_profile_sha256 !== draft.model_profile_sha256)
       || (reviewAttemptId === null && attempts.rows.some((item) => item.reservation_id === params.attemptId
         && item.call_index === scheme.maxBaseIndex && item.id !== draftAttemptId))) {
@@ -539,7 +545,7 @@ export async function claimJobRepair(
       [params.jobId, params.attemptId, params.phase, draftAttemptId, reviewAttemptId,
         JSON.stringify(plan), existing.rows.length + 1],
     );
-    return { outcome: "claimed", pair: existing.rows.length };
+    return { outcome: "claimed", pair: reservationRows.length };
   });
 }
 

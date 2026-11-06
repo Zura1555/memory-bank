@@ -192,7 +192,7 @@ async function paidStep(
 }
 
 // Claims the phase's next repair record and returns its slot pair index
-// (0 -> draft/review indexes 40/41, 1 -> 42/43). A job admits at most two.
+// (0 -> draft/review indexes 40/41, 1 -> 42/43). Each phase admits at most two.
 async function admitRepair(
   env: Env, params: WorkflowParams, step: WorkflowStep, name: string,
   draftAttemptId: string, reviewAttemptId: string | null, plan: RepairPlan,
