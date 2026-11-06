@@ -424,19 +424,13 @@ export async function claimJobRepair(
   draftAttemptId: string,
   reviewAttemptId: string | null,
   plan: RepairPlan,
-): Promise<{ outcome: "claimed" | "exhausted" | "credit_exhausted"; pair?: number }> {
+): Promise<{ outcome: "claimed" | "exhausted"; pair?: number }> {
   return transaction(database(env), async (client) => {
     const control = await client.query<{ active_attempt_id: string | null }>(
       "SELECT active_attempt_id FROM workflow_control WHERE singleton FOR UPDATE",
     );
-    const budgetResult = await client.query<{
-      campaign_limit_micro_usd: string;
-      available_credit_micro_usd: string | null;
-      held_micro_usd: string;
-      reconciled_spend_micro_usd: string;
-    }>(
-      `SELECT campaign_limit_micro_usd, available_credit_micro_usd, held_micro_usd, reconciled_spend_micro_usd
-       FROM campaign_budget WHERE singleton FOR UPDATE`,
+    const budgetResult = await client.query(
+      "SELECT singleton FROM campaign_budget WHERE singleton FOR UPDATE",
     );
     const reservationResult = await client.query<{
       id: string;
@@ -480,7 +474,7 @@ export async function claimJobRepair(
     if (control.rows[0]?.active_attempt_id !== params.attemptId || !job
       || job.phase_state !== "running" || job.expires_at.getTime() <= Date.now()
       || !budgetResult.rowCount
-      || !reservation || reservation.state !== "held" || reservation.attempt_no !== 1
+      || !reservation || reservation.state !== "held"
       || (Number(reservation.amount_micro_usd) !== BASE_RESERVATION_MICRO_USD
         && Number(reservation.amount_micro_usd) !== REPAIRED_RESERVATION_MICRO_USD)) return { outcome: "exhausted" };
     const latest = await client.query<{ id: string }>(
@@ -522,11 +516,6 @@ export async function claimJobRepair(
     }
 
     if (Number(reservation.amount_micro_usd) === BASE_RESERVATION_MICRO_USD) {
-      const budget = budgetResult.rows[0];
-      if (budget.available_credit_micro_usd === null) return { outcome: "credit_exhausted" };
-      const headroom = Math.min(Number(budget.campaign_limit_micro_usd), Number(budget.available_credit_micro_usd))
-        - Number(budget.held_micro_usd) - Number(budget.reconciled_spend_micro_usd);
-      if (headroom < REPAIR_ALLOWANCE_MICRO_USD) return { outcome: "credit_exhausted" };
       const grown = await client.query(
         `UPDATE phase_reservations SET amount_micro_usd = $2
          WHERE id = $1 AND state = 'held' AND amount_micro_usd = $3`,

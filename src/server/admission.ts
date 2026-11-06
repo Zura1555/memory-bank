@@ -13,24 +13,11 @@ import { revalidateAssessment } from "./gates.ts";
 const RESERVATION_MICRO_USD = 600_000;
 const JOB_LIFETIME_MS = 7 * 24 * 60 * 60 * 1_000;
 
-interface BudgetRow {
-  campaign_limit_micro_usd: string;
-  available_credit_micro_usd: string | null;
-  held_micro_usd: string;
-  reconciled_spend_micro_usd: string;
-  admission_enabled: boolean;
-}
-
 async function reserveBudget(client: PoolClient): Promise<void> {
-  const result = await client.query<BudgetRow>(
-    `SELECT campaign_limit_micro_usd, available_credit_micro_usd, held_micro_usd, reconciled_spend_micro_usd, admission_enabled
-     FROM campaign_budget WHERE singleton FOR UPDATE`,
+  const result = await client.query<{ admission_enabled: boolean }>(
+    "SELECT admission_enabled FROM campaign_budget WHERE singleton FOR UPDATE",
   );
-  const budget = result.rows[0];
-  if (!budget || !budget.admission_enabled || budget.available_credit_micro_usd === null) throw new HttpFailure(503, "ADMISSION_NOT_ENABLED");
-  const authorized = Math.min(Number(budget.campaign_limit_micro_usd), Number(budget.available_credit_micro_usd));
-  const headroom = authorized - Number(budget.held_micro_usd) - Number(budget.reconciled_spend_micro_usd);
-  if (headroom < RESERVATION_MICRO_USD) throw new HttpFailure(402, "AUTHORIZED_CREDIT_EXHAUSTED");
+  if (!result.rows[0]?.admission_enabled) throw new HttpFailure(503, "ADMISSION_NOT_ENABLED");
   await client.query("UPDATE campaign_budget SET held_micro_usd = held_micro_usd + $1, updated_at = now() WHERE singleton", [RESERVATION_MICRO_USD]);
 }
 

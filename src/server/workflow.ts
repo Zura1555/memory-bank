@@ -208,7 +208,7 @@ async function admitRepair(
     throw new ModelCallError(admission.failure.code, null, false);
   }
   if (admission.value.outcome !== "claimed") {
-    throw new ModelCallError(admission.value.outcome === "exhausted" ? "REPAIR_EXHAUSTED" : "REPAIR_CREDIT_EXHAUSTED", null, false);
+    throw new ModelCallError("REPAIR_EXHAUSTED", null, false);
   }
   return admission.value.pair!;
 }
