@@ -5,14 +5,14 @@ import { Button } from "@base-ui/react/button";
 export function WorkflowDrawer({ open, onOpenChange, trigger, title, description, finalFocus, children }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  trigger: ReactElement;
+  trigger?: ReactElement;
   title: string;
   description: string;
   finalFocus?: () => HTMLElement | boolean | null;
   children: ReactNode;
 }) {
   return <Drawer.Root open={open} onOpenChange={onOpenChange} swipeDirection="right">
-    <Drawer.Trigger render={trigger} />
+    {trigger ? <Drawer.Trigger render={trigger} /> : null}
     <Drawer.Portal>
       <Drawer.Backdrop className="workflow-backdrop" />
       <Drawer.Viewport className="workflow-drawer-viewport">

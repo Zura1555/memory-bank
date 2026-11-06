@@ -118,7 +118,7 @@ button, a { -webkit-touch-callout: none; }
 button { font: inherit; }
 a { color: var(--accent); font-weight: 600; text-decoration-thickness: 1px; text-underline-offset: .18em; }
 
-button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible, .evidence-dialog:focus-visible {
+button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 2px;
 }
@@ -1095,14 +1095,48 @@ textarea::placeholder { color: var(--placeholder); opacity: 1; }
   background: var(--quiet);
   margin-bottom: 1.15rem;
 }
-.action-card {
-  padding: .9rem;
+/* What to verify next — grouped checklist */
+.action-group-list { display: grid; gap: var(--space-3); }
+.action-group {
+  min-width: 0;
+  padding: var(--space-4) var(--space-5);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
-  background: var(--quiet);
+  background: var(--surface);
 }
-.action-card h4 { margin: 0; font-size: var(--text-body); color: var(--ink); }
-.action-card .claim-card { margin-top: .65rem; }
+.action-group-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--line);
+}
+.action-group-heading h4 { margin: 0; font-size: var(--text-lead); color: var(--ink); overflow-wrap: anywhere; }
+.action-group-heading > .muted { flex: 0 0 auto; font-size: var(--text-xs); font-weight: 700; }
+.verify-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.verify-item { min-width: 0; padding: var(--space-4) 0; }
+.verify-item + .verify-item { border-top: 1px solid var(--line); }
+.verify-item:last-child { padding-bottom: 0; }
+.verify-sentences { display: grid; gap: .55rem; margin: 0; padding: 0; list-style: none; }
+.verify-sentences li { display: flex; align-items: flex-start; gap: var(--space-3); color: var(--body-ink); font-size: var(--text-body); line-height: 1.55; }
+.verify-sentences svg { flex: 0 0 auto; margin-top: .26rem; color: var(--accent-bright); }
+.verify-request { margin-top: var(--space-3); }
+.verify-request-label { display: block; margin-bottom: var(--space-1); color: var(--muted); font-size: var(--text-xs); font-weight: 700; }
+.verify-quote {
+  display: block;
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--accent-bar);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--quiet);
+  color: var(--muted);
+  font-size: var(--text-detail);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.verify-quote + .verify-quote { margin-top: var(--space-2); }
+.verify-item .source-links { margin-top: var(--space-3); }
 
 .lead-card, .case-card, .claim-card, .work-card, .brief-card {
   min-width: 0;
@@ -1336,29 +1370,7 @@ input[type="checkbox"] {
 }
 .fictional-reminder p { margin: 0; color: var(--accent-strong); font-size: var(--text-detail); font-weight: 600; line-height: 1.45; }
 
-/* Evidence Inspector Dialog & Pane */
-.evidence-dialog {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: min(100% - 2rem, 44rem);
-  max-width: none;
-  max-height: min(88dvh, 52rem);
-  margin: auto;
-  padding: clamp(var(--space-4), 4vw, 1.6rem);
-  overflow: auto;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-dialog);
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: var(--frame-ring), var(--shadow-dialog);
-  overscroll-behavior: contain;
-}
-.evidence-backdrop { position: fixed; inset: 0; background: var(--backdrop); }
-.dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); padding-bottom: .85rem; margin-bottom: var(--space-4); border-bottom: 1px solid var(--line); }
-.dialog-header h2 { margin: 0; font-size: 1.35rem; font-weight: 800; }
-.dialog-header .eyebrow { margin-bottom: .2rem; }
+/* Evidence Inspector Passage */
 .icon-button { min-height: 2.35rem; padding: .45rem var(--space-3); font-size: .82rem; }
 .passage-content h3 { margin: .85rem 0 var(--space-1); font-size: var(--text-title-md); font-weight: 800; line-height: 1.35; overflow-wrap: anywhere; }
 .passage-content > p { margin: var(--space-1) 0 .85rem; font-size: .82rem; }
@@ -1380,25 +1392,8 @@ input[type="checkbox"] {
 .location-list dd { margin: 0; overflow-wrap: anywhere; font-weight: 600; color: var(--ink); }
 
 .evidence-workspace, .evidence-main { min-width: 0; }
-.evidence-pane {
-  min-width: 0;
-  padding: var(--space-5);
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-dialog);
-  background: var(--surface);
-  box-shadow: var(--frame-ring), var(--shadow);
-  overflow-wrap: anywhere;
-}
-.evidence-pane:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-@media (min-width: 1280px) {
-  .evidence-workspace[data-inspecting] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(20rem, 26rem); align-items: start; gap: var(--space-6); }
-  .evidence-pane { position: sticky; top: 1rem; max-height: calc(100dvh - 2rem); margin-top: var(--space-8); overflow-y: auto; overscroll-behavior: contain; }
-  .evidence-workspace[data-inspecting] .assessment-layout,
-  .evidence-workspace[data-inspecting] .step-one-grid,
-  .evidence-workspace[data-inspecting] .anduin-overview-grid { grid-template-columns: minmax(0, 1fr); }
-  .evidence-workspace[data-inspecting] .card-grid { grid-template-columns: minmax(0, 1fr); }
-  .evidence-workspace[data-inspecting] .source-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
+.passage-content strong { font-weight: 800; color: var(--ink); }
+.passage-content code { padding: .08rem .3rem; border-radius: .3rem; background: var(--token-bg); color: var(--token-ink); font-size: .92em; }
 
 .app-footer {
   display: flex;

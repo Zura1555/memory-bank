@@ -1,6 +1,5 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Dialog } from "@base-ui/react/dialog";
 import { Select } from "@base-ui/react/select";
 import { Button } from "@base-ui/react/button";
 import { Field } from "@base-ui/react/field";
@@ -577,6 +576,31 @@ function ClaimGroup({ title, ids, claims, inspect }: { title: string; ids: strin
 function WithheldNote({ count }: { count: number }) {
   if (count === 0) return null;
   return <p className="withheld-note" role="note">{count} claim{count === 1 ? " was" : "s were"} withheld during evidence review. Withheld text is not shown.</p>;
+}
+
+const sentenceSegmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "sentence" })
+  : null;
+
+function verifySentences(text: string): string[] {
+  if (!sentenceSegmenter) return [text];
+  const parts = Array.from(sentenceSegmenter.segment(text), (part) => part.segment.trim()).filter((part) => part.length > 0);
+  return parts.length > 1 ? parts : [text];
+}
+
+function VerifyItem({ claim, inspect }: { claim: Claim; inspect: InspectPassage }) {
+  const requestQuotes = claim.requestQuotes.filter((quote) => !claim.text.includes(quote));
+  return <li className="verify-item">
+    <ul className="verify-sentences">{verifySentences(claim.text).map((sentence, index) => <li key={index}>
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+      <span>{sentence}</span>
+    </li>)}</ul>
+    {requestQuotes.length > 0 && <div className="verify-request">
+      <span className="verify-request-label">Client request excerpt{requestQuotes.length > 1 ? "s" : ""}</span>
+      {requestQuotes.map((quote) => <q className="verify-quote" key={quote}>{quote}</q>)}
+    </div>}
+    <SourceLinks refs={claim.sourceRefs} inspect={inspect} />
+  </li>;
 }
 
 function LeadCard({ lead, contrast = false, claims, inspect }: { lead: Lead; contrast?: boolean; claims: ClaimMap; inspect: InspectPassage }) {
@@ -1324,7 +1348,7 @@ function EvidencePassage({ sourceRef, preview = false, plainLanguage = false }: 
           <div className="badge-row">{plainLanguage ? <Badge tone="fictional">Past example</Badge> : <><Badge tone="fictional">Fictional record</Badge><Badge>{label(passage.sourceKind)}</Badge></>}</div>
           <h3>{passage.title}</h3>
           {passage.statedDate ? <p className="muted">{plainLanguage ? passage.statedDate : `Stated date: ${passage.statedDate}`}</p> : !plainLanguage && <p className="muted">No stated date</p>}
-          <blockquote>{passage.excerpt}</blockquote>
+          <blockquote>{inlineMarkdown(passage.excerpt)}</blockquote>
           {Object.keys(passage.location).length > 0 && (
             <dl className="location-list">
               {locationEntries(passage.location).map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
@@ -1337,65 +1361,30 @@ function EvidencePassage({ sourceRef, preview = false, plainLanguage = false }: 
   );
 }
 
+function inlineMarkdown(text: string): ReactNode[] {
+  return text.split(/(\*\*.+?\*\*|`[^`\n]+`)/g).map((part, index) => {
+    if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) return <code key={index}>{part.slice(1, -1)}</code>;
+    return part;
+  });
+}
+
 function EvidenceWorkspace({ sourceRef, onInspect, children }: {
   sourceRef: SourceRef | null;
   onInspect: (ref: SourceRef | null) => void;
   children: ReactNode;
 }) {
   const lookup = useSourceLookup();
-  const [desktop, setDesktop] = useState(() => window.matchMedia("(min-width: 1280px)").matches);
-  const pane = useRef<HTMLElement>(null);
-  const open = sourceRef !== null;
-  const closeInspection = useEffectEvent(() => onInspect(null));
-  useEffect(() => {
-    const media = window.matchMedia("(min-width: 1280px)");
-    const update = () => setDesktop(media.matches);
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
-  useEffect(() => {
-    if (!open || !desktop) return;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const panel = pane.current;
-    panel?.focus({ preventScroll: true });
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) {
-        event.preventDefault();
-        closeInspection();
-      }
-    };
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("keydown", escape);
-      if (opener?.isConnected && !opener.closest("[hidden], [inert]")
-        && (panel?.contains(document.activeElement) || document.activeElement === document.body)) {
-        opener.focus({ preventScroll: true });
-      }
-    };
-  }, [sourceRef, open, desktop]);
-  const content = sourceRef && <>
-    <p className="field-hint">Inspecting a source does not select work or establish its applicability to this request.</p>
-    <p className="record-id" title={`${sourceRef.caseId} / ${sourceRef.artifactId} · ${sourceRef.versionId} · ${sourceRef.passageId}`}>Case {lookup.caseTitle(sourceRef.caseId)} · Artifact {lookup.artifactTitle(sourceRef)} · Retained version {sourceRef.versionId} · {lookup.passageLabel(sourceRef)}</p>
-    <EvidencePassage key={JSON.stringify(sourceRef)} sourceRef={sourceRef} />
-  </>;
-  return <div className="evidence-workspace" data-inspecting={open && desktop ? "" : undefined}>
+  return <div className="evidence-workspace">
     <div className="evidence-main">{children}</div>
-    {desktop ? open && <aside className="evidence-pane" aria-label="Source inspection" tabIndex={-1} ref={pane}>
-      <div className="dialog-header"><div><p className="eyebrow">Source inspection · Fictional</p><h2>Exact passage</h2></div>
-        <button className="icon-button" type="button" onClick={() => onInspect(null)} aria-label="Close passage">Close</button></div>
-      {content}
-    </aside> : <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onInspect(null); }}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="evidence-backdrop" />
-        <Dialog.Popup className="evidence-dialog" aria-modal="true">
-          <div className="dialog-header"><div>
-            <Dialog.Description className="eyebrow">Source inspection · Fictional</Dialog.Description>
-            <Dialog.Title>Exact passage</Dialog.Title>
-          </div><Dialog.Close className="icon-button" aria-label="Close passage">Close</Dialog.Close></div>
-          {content}
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>}
+    <WorkflowDrawer open={sourceRef !== null} onOpenChange={(next) => { if (!next) onInspect(null); }}
+      title="Exact passage"
+      description="Source inspection · fictional. Inspecting a source does not select work or establish its applicability to this request.">
+      {sourceRef && <>
+        <p className="record-id" title={`${sourceRef.caseId} / ${sourceRef.artifactId} · ${sourceRef.versionId} · ${sourceRef.passageId}`}>Case {lookup.caseTitle(sourceRef.caseId)} · Artifact {lookup.artifactTitle(sourceRef)} · Retained version {sourceRef.versionId} · {lookup.passageLabel(sourceRef)}</p>
+        <EvidencePassage key={JSON.stringify(sourceRef)} sourceRef={sourceRef} />
+      </>}
+    </WorkflowDrawer>
   </div>;
 }
 
@@ -1421,6 +1410,11 @@ function AssessmentProgress({ stage }: { stage?: JobStage }) {
 
 // Authored from public fictional corpus requests, never held-out evaluation requests.
 const suggestedRequests: { title: string; basis: string; focus: string; tone: AvatarTone; request: string }[] = [
+  { title: "Load extracted investor records", basis: "Digitization team", focus: "Field map & reconciliation", tone: "blue", request: "Our digitization team needs to load about 1,200 investor records extracted from signed subscription documents into a sandboxed review workspace via a UTF-8 CSV export. Load only records marked active; preserve each source key for reconciliation and report accepted, rejected, and duplicate counts so the client can review the rejection list. What past field-mapping and reconciliation work could help, and what must we verify for this workspace? No production writes are authorized." },
+  { title: "Scope QA reviewer access", basis: "Digitization team", focus: "Read-only access, MFA & expiry", tone: "sky", request: "Two external QA reviewers need temporary read-only access to rejected document-extraction rows in a test workspace. Require named accounts, multifactor authentication, an expiry date, and an access log; exclude full investor documents and configuration changes. Find prior scoped-access work and identify unverified lifecycle or audit controls." },
+  { title: "Hand over the extraction queue", basis: "Digitization ops", focus: "Runbook & recovery drill", tone: "amber", request: "Prepare a test-environment handover of our nightly document-extraction queue to a primary and a backup operator. We need an operator runbook, an escalation contact, a documented recovery procedure, and a witnessed recovery exercise. Which past handover work applies, and which acceptance gaps remain? Production scheduling is out of scope." },
+  { title: "Estimate a large archive digitization", basis: "Data migration", focus: "Volume, dedupe & restart", tone: "coral", request: "Plan loading roughly 84,000 investor contact records from a legacy CRM export into the new platform. Source exports arrive as monthly CSV files; one contact may have several email addresses and duplicate-identity rules are undocumented. We must preserve the primary identifier, track rejected rows, and restart safely after a failed transfer without creating duplicates. Which past high-volume import work applies, and what is still unresolved?" },
+  { title: "Sync holdings from a legacy API", basis: "Platform integration", focus: "API version & polling limits", tone: "navy", request: "Build a one-way sync of holding-status updates from a legacy fund-administration API into our ledger — at most 40 updates per day, status polling every 15 minutes, and a daily exception report, in a test tenant only. The source API's generation and support status are unconfirmed. Which past connector work applies, and what version limits must we verify?" },
   { title: "Plan a sandbox CSV import", basis: "Cedar Supply", focus: "CSV mapping & reconciliation", tone: "blue", request: "Plan a sandbox import of active supplier records from a UTF-8 CSV. Preserve source keys and reconcile accepted, rejected, and duplicate rows. What past mapping and reconciliation work could help, and what must we verify for a new target? No production writes are authorized." },
   { title: "Scope temporary support access", basis: "Grove Clinic", focus: "Read-only access & MFA log", tone: "sky", request: "Two external support engineers need temporary read-only access to import errors in a test workspace. Require named accounts, MFA, expiry, and an access log; exclude patient charts and configuration changes. Find useful prior access work and identify unverified lifecycle or audit controls." },
   { title: "Prepare an operator handover", basis: "Ibis Foods", focus: "Runbook & recovery drill", tone: "amber", request: "Prepare a test-environment handover of a nightly inventory import to a primary and backup operator. We need a runbook, escalation contact, recovery procedure, and witnessed recovery exercise. Which past work is useful, and which acceptance gaps remain? Production scheduling is out of scope." },
@@ -1699,6 +1693,18 @@ function App({ active }: { active: boolean }) {
     }
     return [...groups];
   }, [assessment]);
+  const nextActionGroups = useMemo(() => {
+    const groups = new Map<string, { caseId: string; artifactId: string; claims: Claim[] }>();
+    for (const action of assessment?.nextActions ?? []) {
+      const claim = assessmentClaims.get(action.claimId);
+      if (!claim) continue;
+      const key = `${action.caseId} ${action.artifactId}`;
+      const group = groups.get(key);
+      if (group) group.claims.push(claim);
+      else groups.set(key, { caseId: action.caseId, artifactId: action.artifactId, claims: [claim] });
+    }
+    return [...groups.values()];
+  }, [assessment, assessmentClaims]);
   const workChoices = useMemo(() => (assessment?.cases ?? []).flatMap((caseItem) => caseItem.artifactWork.map((item) => {
     const sourceRefs = checkedArtifactRefs(caseItem.caseId, caseItem.availability, item, assessmentClaims);
     return {
@@ -2163,11 +2169,14 @@ function App({ active }: { active: boolean }) {
                     <ClaimCard key={item.claimId} claim={assessmentClaims.get(item.claimId)!} inspect={setPassageRef} />,
                   )}</div>
                 </section>}
-                {assessment.nextActions.length > 0 && <section className="content-section" aria-label="Checked next actions">
-                  <div className="section-heading"><div><p className="eyebrow">Action Required</p><h3>What to verify next</h3></div></div>
-                  <div className="card-grid">{assessment.nextActions.map((action) => <article className="action-card" key={action.claimId}>
-                    <div className="avatar-title-row"><AvatarCircle name={action.caseId} /><h4 title={`${action.caseId} / ${action.artifactId}`}>{lookup.caseTitle(action.caseId)} / {lookup.artifactTitle(action)}</h4></div>
-                    <ClaimCard claim={assessmentClaims.get(action.claimId)!} inspect={setPassageRef} />
+                {nextActionGroups.length > 0 && <section className="content-section" aria-labelledby="verify-next-title">
+                  <div className="section-heading"><div><p className="eyebrow">Action Required</p><h3 id="verify-next-title">What to verify next</h3></div><span className="muted">{nextActionGroups.reduce((total, group) => total + group.claims.length, 0)} to verify</span></div>
+                  <div className="action-group-list">{nextActionGroups.map((group) => <article className="action-group" key={`${group.caseId}/${group.artifactId}`}>
+                    <div className="action-group-heading">
+                      <div className="avatar-title-row"><AvatarCircle name={group.caseId} /><h4 title={`${group.caseId} / ${group.artifactId}`}>{lookup.caseTitle(group.caseId)} / {lookup.artifactTitle(group)}</h4></div>
+                      {group.claims.length > 1 && <span className="muted">{group.claims.length} checks</span>}
+                    </div>
+                    <ul className="verify-list">{group.claims.map((claim) => <VerifyItem key={claim.claimId} claim={claim} inspect={setPassageRef} />)}</ul>
                   </article>)}</div>
                 </section>}
                 <section className="content-section" aria-labelledby="lead-title">
