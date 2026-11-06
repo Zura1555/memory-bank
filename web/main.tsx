@@ -588,18 +588,40 @@ function verifySentences(text: string): string[] {
   return parts.length > 1 ? parts : [text];
 }
 
+function VerifyCheck() {
+  return <svg className="verify-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>;
+}
+
+function SourceChips({ refs, inspect }: { refs: SourceRef[]; inspect: InspectPassage }) {
+  const lookup = useSourceLookup();
+  if (refs.length === 0) return null;
+  const uniqueRefs = Array.from(new Map(refs.map((ref) => [`${ref.versionId} ${ref.passageId}`, ref])).values());
+  const versions = Array.from(new Set(uniqueRefs.map((ref) => ref.versionId)));
+  return <div className="verify-sources" aria-label="Checked source records">
+    <span className="verify-request-label">Evidence</span>
+    {uniqueRefs.map((ref) => <button key={`${ref.versionId}-${ref.passageId}`} className="verify-chip" type="button" title={lookup.refLabel(ref)} onClick={() => inspect(ref)}>{lookup.passageLabel(ref)}</button>)}
+    {versions.map((versionId) => <a key={versionId} className="verify-original" href={`/api/evidence/originals/${encodeURIComponent(versionId)}`} title={`Download ${versionId}`}>Original · {versionId}</a>)}
+  </div>;
+}
+
 function VerifyItem({ claim, inspect }: { claim: Claim; inspect: InspectPassage }) {
   const requestQuotes = claim.requestQuotes.filter((quote) => !claim.text.includes(quote));
-  return <li className="verify-item">
-    <ul className="verify-sentences">{verifySentences(claim.text).map((sentence, index) => <li key={index}>
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-      <span>{sentence}</span>
-    </li>)}</ul>
+  const [lead, ...rest] = verifySentences(claim.text);
+  const detail = <>
+    {rest.length > 0 && <ul className="verify-sentences">{rest.map((sentence, index) => <li key={index}><VerifyCheck /><span>{sentence}</span></li>)}</ul>}
     {requestQuotes.length > 0 && <div className="verify-request">
       <span className="verify-request-label">Client request excerpt{requestQuotes.length > 1 ? "s" : ""}</span>
       {requestQuotes.map((quote) => <q className="verify-quote" key={quote}>{quote}</q>)}
     </div>}
-    <SourceLinks refs={claim.sourceRefs} inspect={inspect} />
+    <SourceChips refs={claim.sourceRefs} inspect={inspect} />
+  </>;
+  const collapsible = rest.length > 0 || requestQuotes.length > 0 || claim.sourceRefs.length > 0;
+  return <li className="verify-item">
+    {!collapsible ? <p className="verify-lead"><VerifyCheck /><span>{claim.text}</span></p>
+      : <details className="verify-detail">
+        <summary><VerifyCheck /><span className="verify-lead-text">{lead}</span><svg className="verify-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
+        <div className="verify-detail-body">{detail}</div>
+      </details>}
   </li>;
 }
 
@@ -2174,7 +2196,7 @@ function App({ active }: { active: boolean }) {
                   <div className="action-group-list">{nextActionGroups.map((group) => <article className="action-group" key={`${group.caseId}/${group.artifactId}`}>
                     <div className="action-group-heading">
                       <div className="avatar-title-row"><AvatarCircle name={group.caseId} /><h4 title={`${group.caseId} / ${group.artifactId}`}>{lookup.caseTitle(group.caseId)} / {lookup.artifactTitle(group)}</h4></div>
-                      {group.claims.length > 1 && <span className="muted">{group.claims.length} checks</span>}
+                      <span className="muted">{group.claims.length} check{group.claims.length === 1 ? "" : "s"} · {new Set(group.claims.flatMap((claim) => claim.sourceRefs.map((ref) => `${ref.versionId} ${ref.passageId}`))).size} passages</span>
                     </div>
                     <ul className="verify-list">{group.claims.map((claim) => <VerifyItem key={claim.claimId} claim={claim} inspect={setPassageRef} />)}</ul>
                   </article>)}</div>
