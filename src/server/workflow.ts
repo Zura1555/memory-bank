@@ -475,7 +475,7 @@ async function checkedAssessmentPhase(
         // pre-repair draft and cannot re-dispatch against the repaired one.
         reviewAttemptId = await paidStep(
           env, params, step, `${params.phase}-repair-support-review-${repairScope.pair}`,
-          repairScope.pair === 0 ? scheme.repairReviewIndex : scheme.repair2ReviewIndex, "assessment_review", reviewPrompt, scheme,
+          scheme.repairReviewIndex + 2 * repairScope.pair, "assessment_review", reviewPrompt, scheme,
         );
         const review = await loadStageAttempt(env, reviewAttemptId);
         if (review.usage.reportedCostUsd === null) throw new ReconciliationRequired(reviewAttemptId);
@@ -521,7 +521,7 @@ async function checkedAssessmentPhase(
       plan = evaluated.plan;
       if (plan === null) return evaluated.checked;
     }
-    if (repairBudget.used >= 2) throw new ModelCallError("REPAIR_REJECTED", null, false);
+    if (repairBudget.used >= 3) throw new ModelCallError("REPAIR_REJECTED", null, false);
     if (plan === null) throw new ModelCallError("REPAIR_NOT_ACTIONABLE", null, false);
     requireEvidenceForRepair(corpus);
     const pair = await admitRepair(env, params, step, `${params.phase}-repair-admission-${repairBudget.used}`, synthesis.attemptId, reviewAttemptId, plan);
@@ -529,7 +529,7 @@ async function checkedAssessmentPhase(
     repairScope = { original: composedWire, plan, pair };
     await setStage(env, params, "drafting");
     const repairAttemptId = await paidStep(
-      env, params, step, `${params.phase}-repair-draft-${pair}`, pair === 0 ? scheme.repairDraftIndex : scheme.repair2DraftIndex, "assessment_draft",
+      env, params, step, `${params.phase}-repair-draft-${pair}`, scheme.repairDraftIndex + 2 * pair, "assessment_draft",
       repairPrompt(draftPrompt, composedWire, plan), scheme,
     );
     const repairAttempt = await loadStageAttempt(env, repairAttemptId);
@@ -641,7 +641,7 @@ async function checkedBriefPhase(
         // like the assessment: substage indexes hold cached pre-repair rows.
         reviewAttemptId = await paidStep(
           env, params, step, `${params.phase}-repair-support-review-${repairScope.pair}`,
-          repairScope.pair === 0 ? scheme.repairReviewIndex : scheme.repair2ReviewIndex, "brief_review", reviewPrompt, scheme,
+          scheme.repairReviewIndex + 2 * repairScope.pair, "brief_review", reviewPrompt, scheme,
         );
         const review = await loadStageAttempt(env, reviewAttemptId);
         if (review.usage.reportedCostUsd === null) throw new ReconciliationRequired(reviewAttemptId);
@@ -683,7 +683,7 @@ async function checkedBriefPhase(
       plan = evaluated.plan;
       if (plan === null) return evaluated.checked;
     }
-    if (repairBudget.used >= 2) throw new ModelCallError("REPAIR_REJECTED", null, false);
+    if (repairBudget.used >= 3) throw new ModelCallError("REPAIR_REJECTED", null, false);
     if (plan === null) throw new ModelCallError("REPAIR_NOT_ACTIONABLE", null, false);
     requireEvidenceForRepair(corpus);
     const pair = await admitRepair(env, params, step, `${params.phase}-repair-admission-${repairBudget.used}`, draftTriggerAttemptId, reviewAttemptId, plan);
@@ -691,7 +691,7 @@ async function checkedBriefPhase(
     repairScope = { original: composedWire, plan, pair };
     await setStage(env, params, "drafting");
     const repairAttemptId = await paidStep(
-      env, params, step, `${params.phase}-repair-draft-${pair}`, pair === 0 ? scheme.repairDraftIndex : scheme.repair2DraftIndex, "brief_draft",
+      env, params, step, `${params.phase}-repair-draft-${pair}`, scheme.repairDraftIndex + 2 * pair, "brief_draft",
       repairPrompt(draftPrompt, composedWire, plan), scheme,
     );
     const repairAttempt = await loadStageAttempt(env, repairAttemptId);

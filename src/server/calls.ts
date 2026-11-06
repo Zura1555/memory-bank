@@ -23,6 +23,8 @@ export const ASSESSMENT_REPAIR = 40;
 export const ASSESSMENT_REPAIR_REVIEW = 41;
 export const ASSESSMENT_REPAIR2 = 42;
 export const ASSESSMENT_REPAIR2_REVIEW = 43;
+export const ASSESSMENT_REPAIR3 = 44;
+export const ASSESSMENT_REPAIR3_REVIEW = 45;
 export const BRIEF_ITEM_DRAFT_BASE = 1;
 export const BRIEF_ITEM_REVIEW_BASE = 9;
 export const BRIEF_SYNTHESIS_REVIEW = 17;
@@ -30,6 +32,8 @@ export const BRIEF_REPAIR_DRAFT = 40;
 export const BRIEF_REPAIR_REVIEW = 41;
 export const BRIEF_REPAIR2_DRAFT = 42;
 export const BRIEF_REPAIR2_REVIEW = 43;
+export const BRIEF_REPAIR3_DRAFT = 44;
+export const BRIEF_REPAIR3_REVIEW = 45;
 // A base call at index i may re-dispatch once at i + RETRY_SLOT_OFFSET. The
 // offset keeps every retry slot below the repair indexes for both schemes.
 export const RETRY_SLOT_OFFSET = 20;
@@ -43,6 +47,8 @@ export interface PhaseCallScheme {
   repairReviewIndex: ModelCallIndex;
   repair2DraftIndex: ModelCallIndex;
   repair2ReviewIndex: ModelCallIndex;
+  repair3DraftIndex: ModelCallIndex;
+  repair3ReviewIndex: ModelCallIndex;
   draftStages: readonly ModelStage[];
   reviewStage: ModelStage;
 }
@@ -53,6 +59,8 @@ export const ASSESSMENT_CALLS: PhaseCallScheme = {
   repairReviewIndex: ASSESSMENT_REPAIR_REVIEW,
   repair2DraftIndex: ASSESSMENT_REPAIR2,
   repair2ReviewIndex: ASSESSMENT_REPAIR2_REVIEW,
+  repair3DraftIndex: ASSESSMENT_REPAIR3,
+  repair3ReviewIndex: ASSESSMENT_REPAIR3_REVIEW,
   draftStages: ["request_parse", "case_draft", "synthesis_draft", "assessment_draft", "case_review", "synthesis_review", "assessment_review"],
   reviewStage: "assessment_review",
 };
@@ -62,6 +70,8 @@ export const BRIEF_CALLS: PhaseCallScheme = {
   repairReviewIndex: BRIEF_REPAIR_REVIEW,
   repair2DraftIndex: BRIEF_REPAIR2_DRAFT,
   repair2ReviewIndex: BRIEF_REPAIR2_REVIEW,
+  repair3DraftIndex: BRIEF_REPAIR3_DRAFT,
+  repair3ReviewIndex: BRIEF_REPAIR3_REVIEW,
   draftStages: ["brief_draft", "brief_item_draft", "brief_item_review", "brief_synthesis_review", "brief_review"],
   reviewStage: "brief_review",
 };
@@ -72,15 +82,18 @@ export function phaseCallScheme(phase: WorkflowParams["phase"]): PhaseCallScheme
 
 function isRepairIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
   return callIndex === scheme.repairDraftIndex || callIndex === scheme.repairReviewIndex
-    || callIndex === scheme.repair2DraftIndex || callIndex === scheme.repair2ReviewIndex;
+    || callIndex === scheme.repair2DraftIndex || callIndex === scheme.repair2ReviewIndex
+    || callIndex === scheme.repair3DraftIndex || callIndex === scheme.repair3ReviewIndex;
 }
 
 function isRepairDraftIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
-  return callIndex === scheme.repairDraftIndex || callIndex === scheme.repair2DraftIndex;
+  return callIndex === scheme.repairDraftIndex || callIndex === scheme.repair2DraftIndex
+    || callIndex === scheme.repair3DraftIndex;
 }
 
 function isRepairReviewIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
-  return callIndex === scheme.repairReviewIndex || callIndex === scheme.repair2ReviewIndex;
+  return callIndex === scheme.repairReviewIndex || callIndex === scheme.repair2ReviewIndex
+    || callIndex === scheme.repair3ReviewIndex;
 }
 
 // The repair record ordinal an index belongs to: 0 for the first admitted
@@ -106,7 +119,7 @@ function isBaseOrRetryIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme):
 // repair is justified instead by the first repair's fresh review.
 function isReviewTriggerIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme, pair: number): boolean {
   return callIndex === scheme.maxBaseIndex || callIndex === scheme.maxBaseIndex + RETRY_SLOT_OFFSET
-    || (pair === 1 && callIndex === scheme.repairReviewIndex);
+    || (pair >= 1 && callIndex === scheme.repairReviewIndex + 2 * (pair - 1));
 }
 
 interface BegunAttempt {
@@ -468,7 +481,7 @@ export async function claimJobRepair(
       && row.draft_attempt_id === draftAttemptId && row.review_attempt_id === reviewAttemptId
       && row.plan_json !== null && stableJson(row.plan_json) === stableJson(plan));
     if (matched >= 0) return { outcome: "claimed", pair: matched };
-    if (reservationRows.length >= 2) return { outcome: "exhausted" };
+    if (reservationRows.length >= 3) return { outcome: "exhausted" };
     const reservation = reservationResult.rows[0];
     const job = jobResult.rows[0];
     if (control.rows[0]?.active_attempt_id !== params.attemptId || !job
