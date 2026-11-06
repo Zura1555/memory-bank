@@ -21,11 +21,15 @@ export const CASE_REVIEW_BASE = 11;
 export const ASSESSMENT_REVIEW = 19;
 export const ASSESSMENT_REPAIR = 40;
 export const ASSESSMENT_REPAIR_REVIEW = 41;
+export const ASSESSMENT_REPAIR2 = 42;
+export const ASSESSMENT_REPAIR2_REVIEW = 43;
 export const BRIEF_ITEM_DRAFT_BASE = 1;
 export const BRIEF_ITEM_REVIEW_BASE = 9;
 export const BRIEF_SYNTHESIS_REVIEW = 17;
 export const BRIEF_REPAIR_DRAFT = 40;
 export const BRIEF_REPAIR_REVIEW = 41;
+export const BRIEF_REPAIR2_DRAFT = 42;
+export const BRIEF_REPAIR2_REVIEW = 43;
 // A base call at index i may re-dispatch once at i + RETRY_SLOT_OFFSET. The
 // offset keeps every retry slot below the repair indexes for both schemes.
 export const RETRY_SLOT_OFFSET = 20;
@@ -37,6 +41,8 @@ export interface PhaseCallScheme {
   maxBaseIndex: ModelCallIndex;
   repairDraftIndex: ModelCallIndex;
   repairReviewIndex: ModelCallIndex;
+  repair2DraftIndex: ModelCallIndex;
+  repair2ReviewIndex: ModelCallIndex;
   draftStages: readonly ModelStage[];
   reviewStage: ModelStage;
 }
@@ -45,6 +51,8 @@ export const ASSESSMENT_CALLS: PhaseCallScheme = {
   maxBaseIndex: ASSESSMENT_REVIEW,
   repairDraftIndex: ASSESSMENT_REPAIR,
   repairReviewIndex: ASSESSMENT_REPAIR_REVIEW,
+  repair2DraftIndex: ASSESSMENT_REPAIR2,
+  repair2ReviewIndex: ASSESSMENT_REPAIR2_REVIEW,
   draftStages: ["request_parse", "case_draft", "synthesis_draft", "assessment_draft", "case_review", "synthesis_review", "assessment_review"],
   reviewStage: "assessment_review",
 };
@@ -52,6 +60,8 @@ export const BRIEF_CALLS: PhaseCallScheme = {
   maxBaseIndex: BRIEF_SYNTHESIS_REVIEW,
   repairDraftIndex: BRIEF_REPAIR_DRAFT,
   repairReviewIndex: BRIEF_REPAIR_REVIEW,
+  repair2DraftIndex: BRIEF_REPAIR2_DRAFT,
+  repair2ReviewIndex: BRIEF_REPAIR2_REVIEW,
   draftStages: ["brief_draft", "brief_item_draft", "brief_item_review", "brief_synthesis_review", "brief_review"],
   reviewStage: "brief_review",
 };
@@ -61,7 +71,22 @@ export function phaseCallScheme(phase: WorkflowParams["phase"]): PhaseCallScheme
 }
 
 function isRepairIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
-  return callIndex === scheme.repairDraftIndex || callIndex === scheme.repairReviewIndex;
+  return callIndex === scheme.repairDraftIndex || callIndex === scheme.repairReviewIndex
+    || callIndex === scheme.repair2DraftIndex || callIndex === scheme.repair2ReviewIndex;
+}
+
+function isRepairDraftIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
+  return callIndex === scheme.repairDraftIndex || callIndex === scheme.repair2DraftIndex;
+}
+
+function isRepairReviewIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
+  return callIndex === scheme.repairReviewIndex || callIndex === scheme.repair2ReviewIndex;
+}
+
+// The repair record ordinal an index belongs to: 0 for the first admitted
+// repair, 1 for the second.
+function repairPairOf(callIndex: ModelCallIndex, scheme: PhaseCallScheme): number {
+  return (callIndex - scheme.repairDraftIndex) >> 1;
 }
 
 // The retry slot belonging to base call i is i + RETRY_SLOT_OFFSET. Only base
@@ -77,9 +102,11 @@ function isBaseOrRetryIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme):
 }
 
 // The recorded review attempt is the maxBaseIndex call or — when that call
-// needed its retry — the deterministic retry slot belonging to it.
-function isReviewTriggerIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme): boolean {
-  return callIndex === scheme.maxBaseIndex || callIndex === scheme.maxBaseIndex + RETRY_SLOT_OFFSET;
+// needed its retry — the deterministic retry slot belonging to it. A second
+// repair is justified instead by the first repair's fresh review.
+function isReviewTriggerIndex(callIndex: ModelCallIndex, scheme: PhaseCallScheme, pair: number): boolean {
+  return callIndex === scheme.maxBaseIndex || callIndex === scheme.maxBaseIndex + RETRY_SLOT_OFFSET
+    || (pair === 1 && callIndex === scheme.repairReviewIndex);
 }
 
 interface BegunAttempt {
@@ -140,8 +167,8 @@ async function beginAttempt(
     throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
   }
   if (repair) {
-    if ((callIndex === scheme.repairDraftIndex && !scheme.draftStages.includes(stage))
-      || (callIndex === scheme.repairReviewIndex && stage !== scheme.reviewStage)) {
+    if ((isRepairDraftIndex(callIndex, scheme) && !scheme.draftStages.includes(stage))
+      || (isRepairReviewIndex(callIndex, scheme) && stage !== scheme.reviewStage)) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
     const control = await client.query<{ active_attempt_id: string | null }>(
@@ -178,18 +205,19 @@ async function beginAttempt(
     review_attempt_id: string | null;
   }>(
     `SELECT phase, plan_json, draft_attempt_id, review_attempt_id FROM job_repairs
-     WHERE job_id = $1 AND reservation_id = $2 FOR UPDATE`,
+     WHERE job_id = $1 AND reservation_id = $2 ORDER BY created_at FOR UPDATE`,
     [params.jobId, params.attemptId],
   ) : null;
+  const repairRecord0 = repairRecord?.rows[repair ? repairPairOf(callIndex, scheme) : 0];
   if (repair && (Number(reservation.rows[0].amount_micro_usd) !== REPAIRED_RESERVATION_MICRO_USD
-    || repairRecord?.rows[0]?.phase !== params.phase || !repairRecord.rows[0].plan_json)) {
+    || repairRecord0?.phase !== params.phase || !repairRecord0?.plan_json)) {
     throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
   }
   const existing = await client.query<{ id: string; state: string; result_json: StageOutput | null }>(
     "SELECT id, state, result_json FROM model_attempts WHERE reservation_id = $1 AND call_index = $2 FOR UPDATE",
     [params.attemptId, callIndex],
   );
-  if (existing.rowCount) {
+  if (existing.rows.length) {
     const attempt = existing.rows[0];
     if (attempt.state === "complete" || attempt.state === "invalid") {
       return { attemptId: attempt.id, cached: true };
@@ -228,11 +256,11 @@ async function beginAttempt(
       item.state === "prepared" || item.state === "dispatching" || item.state === "uncertain"
       || knownCostMicroUsd(item.usage) === null);
     if (unresolved) throw new ReconciliationRequired(unresolved.id);
-    const record = repairRecord?.rows[0];
+    const record = repairRecord?.rows[repairPairOf(callIndex, scheme)];
     const trigger = record ? attempts.rows.find((item) => item.id === record.draft_attempt_id) : null;
     const triggerReview = record?.review_attempt_id
       ? attempts.rows.find((item) => item.id === record.review_attempt_id) : null;
-    const repairDraft = previous.find((item) => item.reservation_id === params.attemptId && item.call_index === scheme.repairDraftIndex);
+    const repairDraft = previous.find((item) => item.reservation_id === params.attemptId && item.call_index === callIndex - 1);
     if (attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index > callIndex)
       || previous.some((item) => item.state !== "complete" && item.state !== "invalid")
       || !record || !trigger || trigger.reservation_id !== params.attemptId
@@ -242,10 +270,10 @@ async function beginAttempt(
       || (record.review_attempt_id === null
         ? attempts.rows.some((item) => item.reservation_id === params.attemptId && item.call_index === scheme.maxBaseIndex && item.id !== trigger.id)
         : !triggerReview || triggerReview.reservation_id !== params.attemptId
-          || triggerReview.phase !== params.phase || !isReviewTriggerIndex(triggerReview.call_index, scheme) || triggerReview.state !== "complete")) {
+          || triggerReview.phase !== params.phase || !isReviewTriggerIndex(triggerReview.call_index, scheme, repairPairOf(callIndex, scheme)) || triggerReview.state !== "complete")) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
-    if (callIndex === scheme.repairReviewIndex && (!repairDraft || repairDraft.state !== "complete"
+    if (isRepairReviewIndex(callIndex, scheme) && (!repairDraft || repairDraft.state !== "complete"
       || repairDraft.requested_model !== config.model || repairDraft.model_profile_sha256 !== profileHash
       || knownCostMicroUsd(repairDraft.usage) === null)) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
@@ -396,7 +424,7 @@ export async function claimJobRepair(
   draftAttemptId: string,
   reviewAttemptId: string | null,
   plan: RepairPlan,
-): Promise<"claimed" | "exhausted" | "credit_exhausted"> {
+): Promise<{ outcome: "claimed" | "exhausted" | "credit_exhausted"; pair?: number }> {
   return transaction(database(env), async (client) => {
     const control = await client.query<{ active_attempt_id: string | null }>(
       "SELECT active_attempt_id FROM workflow_control WHERE singleton FOR UPDATE",
@@ -433,28 +461,28 @@ export async function claimJobRepair(
       plan_json: RepairPlan | null;
     }>(
       `SELECT reservation_id, phase, draft_attempt_id, review_attempt_id, plan_json
-       FROM job_repairs WHERE job_id = $1 FOR UPDATE`,
+       FROM job_repairs WHERE job_id = $1 ORDER BY created_at FOR UPDATE`,
       [params.jobId],
     );
-    if (existing.rowCount) {
-      const row = existing.rows[0];
-      return row.reservation_id === params.attemptId && row.phase === params.phase
-        && row.draft_attempt_id === draftAttemptId && row.review_attempt_id === reviewAttemptId
-        && row.plan_json !== null && stableJson(row.plan_json) === stableJson(plan)
-        ? "claimed" : "exhausted";
-    }
+    const matched = existing.rows.findIndex((row) =>
+      row.reservation_id === params.attemptId && row.phase === params.phase
+      && row.draft_attempt_id === draftAttemptId && row.review_attempt_id === reviewAttemptId
+      && row.plan_json !== null && stableJson(row.plan_json) === stableJson(plan));
+    if (matched >= 0) return { outcome: "claimed", pair: matched };
+    if (existing.rows.length >= 2) return { outcome: "exhausted" };
     const reservation = reservationResult.rows[0];
     const job = jobResult.rows[0];
     if (control.rows[0]?.active_attempt_id !== params.attemptId || !job
       || job.phase_state !== "running" || job.expires_at.getTime() <= Date.now()
       || !budgetResult.rowCount
       || !reservation || reservation.state !== "held" || reservation.attempt_no !== 1
-      || Number(reservation.amount_micro_usd) !== BASE_RESERVATION_MICRO_USD) return "exhausted";
+      || (Number(reservation.amount_micro_usd) !== BASE_RESERVATION_MICRO_USD
+        && Number(reservation.amount_micro_usd) !== REPAIRED_RESERVATION_MICRO_USD)) return { outcome: "exhausted" };
     const latest = await client.query<{ id: string }>(
       "SELECT id FROM phase_reservations WHERE job_id = $1 AND phase = $2 ORDER BY attempt_no DESC LIMIT 1",
       [params.jobId, params.phase],
     );
-    if (latest.rows[0]?.id !== reservation.id) return "exhausted";
+    if (latest.rows[0]?.id !== reservation.id) return { outcome: "exhausted" };
     const attempts = await client.query<{
       id: string;
       reservation_id: string;
@@ -473,43 +501,45 @@ export async function claimJobRepair(
       item.state === "prepared" || item.state === "dispatching" || item.state === "uncertain" || knownCostMicroUsd(item.usage) === null);
     if (unresolved) throw new ReconciliationRequired(unresolved.id);
     const scheme = phaseCallScheme(params.phase);
-    if (attempts.rows.some((item) => isRepairIndex(item.call_index, scheme)
-      || (item.state !== "complete" && item.state !== "invalid"))
+    if (attempts.rows.filter((item) => isRepairDraftIndex(item.call_index, scheme)).length > existing.rows.length
+      || attempts.rows.some((item) => item.state !== "complete" && item.state !== "invalid")
       || !draft || draft.reservation_id !== params.attemptId || draft.phase !== params.phase
       || !isBaseOrRetryIndex(draft.call_index, scheme)
       || (draft.state !== "complete" && draft.state !== "invalid")
       || draft.model_profile_sha256 !== modelProfileHash(modelConfig(env))
       || (reviewAttemptId !== null && (!review || review.reservation_id !== params.attemptId
-        || review.phase !== params.phase || !isReviewTriggerIndex(review.call_index, scheme) || review.state !== "complete"))
+        || review.phase !== params.phase || !isReviewTriggerIndex(review.call_index, scheme, existing.rows.length) || review.state !== "complete"))
       || (review != null && review.model_profile_sha256 !== draft.model_profile_sha256)
       || (reviewAttemptId === null && attempts.rows.some((item) => item.reservation_id === params.attemptId
         && item.call_index === scheme.maxBaseIndex && item.id !== draftAttemptId))) {
-      return "exhausted";
+      return { outcome: "exhausted" };
     }
 
-    const budget = budgetResult.rows[0];
-    if (budget.available_credit_micro_usd === null) return "credit_exhausted";
-    const headroom = Math.min(Number(budget.campaign_limit_micro_usd), Number(budget.available_credit_micro_usd))
-      - Number(budget.held_micro_usd) - Number(budget.reconciled_spend_micro_usd);
-    if (headroom < REPAIR_ALLOWANCE_MICRO_USD) return "credit_exhausted";
-
-    const grown = await client.query(
-      `UPDATE phase_reservations SET amount_micro_usd = $2
-       WHERE id = $1 AND state = 'held' AND amount_micro_usd = $3`,
-      [params.attemptId, REPAIRED_RESERVATION_MICRO_USD, BASE_RESERVATION_MICRO_USD],
-    );
-    const held = await client.query(
-      "UPDATE campaign_budget SET held_micro_usd = held_micro_usd + $1, updated_at = now() WHERE singleton",
-      [REPAIR_ALLOWANCE_MICRO_USD],
-    );
-    if (!grown.rowCount || !held.rowCount) throw new Error("REPAIR_RESERVATION_GROW_FAILED");
+    if (Number(reservation.amount_micro_usd) === BASE_RESERVATION_MICRO_USD) {
+      const budget = budgetResult.rows[0];
+      if (budget.available_credit_micro_usd === null) return { outcome: "credit_exhausted" };
+      const headroom = Math.min(Number(budget.campaign_limit_micro_usd), Number(budget.available_credit_micro_usd))
+        - Number(budget.held_micro_usd) - Number(budget.reconciled_spend_micro_usd);
+      if (headroom < REPAIR_ALLOWANCE_MICRO_USD) return { outcome: "credit_exhausted" };
+      const grown = await client.query(
+        `UPDATE phase_reservations SET amount_micro_usd = $2
+         WHERE id = $1 AND state = 'held' AND amount_micro_usd = $3`,
+        [params.attemptId, REPAIRED_RESERVATION_MICRO_USD, BASE_RESERVATION_MICRO_USD],
+      );
+      const held = await client.query(
+        "UPDATE campaign_budget SET held_micro_usd = held_micro_usd + $1, updated_at = now() WHERE singleton",
+        [REPAIR_ALLOWANCE_MICRO_USD],
+      );
+      if (!grown.rowCount || !held.rowCount) throw new Error("REPAIR_RESERVATION_GROW_FAILED");
+    }
     await client.query(
       `INSERT INTO job_repairs
-         (job_id, reservation_id, phase, draft_attempt_id, review_attempt_id, plan_json)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
-      [params.jobId, params.attemptId, params.phase, draftAttemptId, reviewAttemptId, JSON.stringify(plan)],
+         (job_id, reservation_id, phase, draft_attempt_id, review_attempt_id, plan_json, repair_no)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+      [params.jobId, params.attemptId, params.phase, draftAttemptId, reviewAttemptId,
+        JSON.stringify(plan), existing.rows.length + 1],
     );
-    return "claimed";
+    return { outcome: "claimed", pair: existing.rows.length };
   });
 }
 
