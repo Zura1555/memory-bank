@@ -14,14 +14,13 @@ import { expandRepairPatch, assessmentRepairPlan, assertRepairAccepted, assertRe
 
 const env = process.env as any;
 const corpus = await loadCorpus({ ORIGINALS: { get: async (key: string) => {
-  const path = key === "corpus/manifest.json" ? key : `corpus/originals/${key.split("/originals/")[1]}`;
-  const bytes = await readFile(new URL(`../${path}`, import.meta.url));
+  const bytes = await readFile(new URL(`./prod-corpus/${key}`, import.meta.url));
   return { size: bytes.length, arrayBuffer: async () => Uint8Array.from(bytes).buffer, body: new Blob([bytes]).stream() };
 } } } as any);
 
 const client = new pg.Client({ connectionString: process.env.PRODUCTION_DATABASE_URL, ssl: true });
 await client.connect();
-const jobId = "2565ba7d-9f00-451d-935e-6892faafd0ea";
+const jobId = "611eb493-4a07-455a-8b72-179a28b87f36";
 const { rows: [job] } = await client.query("SELECT request_text, corpus_sha256 FROM jobs WHERE id = $1", [jobId]);
 const { rows: wires } = await client.query(
   `SELECT a.call_index, a.raw_output FROM model_attempts a JOIN phase_reservations r ON a.reservation_id = r.id

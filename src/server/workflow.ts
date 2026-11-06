@@ -430,8 +430,20 @@ async function checkedAssessmentPhase(
     const checked = buildCheckedAssessment(draft, verdicts, invalidRefs, corpus, artifactRoles, {
       request, constraints: review.requestConstraints, missingEvidenceReview: review.missingEvidenceReview, requestRoles: review.requestRoles,
     });
-    if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
-    return { checked, plan: assessmentRepairPlan(request, corpus, draft, review, checked) };
+    // A repair the fresh review did not accept is not terminal while the
+    // remaining defects still admit a plan: the job's second repair claim
+    // gets to try again with that residual plan.
+    let acceptance: GateFailure | null = null;
+    if (repairedPlan) {
+      try { assertRepairAccepted(request, repairedPlan, draft, review, checked); }
+      catch (error) {
+        if (!(error instanceof GateFailure)) throw error;
+        acceptance = error;
+      }
+    }
+    const plan = assessmentRepairPlan(request, corpus, draft, review, checked);
+    if (acceptance !== null && plan === null) throw acceptance;
+    return { checked, plan };
   };
   const repairBudget = { used: 0 };
   let repairScope: { original: unknown; plan: RepairPlan; pair: number } | null = null;
@@ -588,8 +600,17 @@ async function checkedBriefPhase(
       assessment,
       requestRoles: review.requestRoles,
     });
-    if (repairedPlan) assertRepairAccepted(request, repairedPlan, draft, review, checked);
-    return { checked, plan: briefRepairPlan(request, corpus, assessment, selections, draft, review, checked) };
+    let acceptance: GateFailure | null = null;
+    if (repairedPlan) {
+      try { assertRepairAccepted(request, repairedPlan, draft, review, checked); }
+      catch (error) {
+        if (!(error instanceof GateFailure)) throw error;
+        acceptance = error;
+      }
+    }
+    const plan = briefRepairPlan(request, corpus, assessment, selections, draft, review, checked);
+    if (acceptance !== null && plan === null) throw acceptance;
+    return { checked, plan };
   };
   const repairBudget = { used: 0 };
   let repairScope: { original: unknown; plan: RepairPlan; pair: number } | null = null;
