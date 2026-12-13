@@ -62,6 +62,7 @@ import {
   assessmentRepairPlan, briefRepairPlan, schemaRepairPlan, repairPrompt, expandRepairPatch, assertRepairScope, assertRepairAccepted, type RepairPlan,
 } from "./repair.ts";
 import { processUpload } from "./uploads.ts";
+import { simpleDraftPrompt, simpleDraftSchema, simpleReviewPrompt, simpleReviewSchema, type AskMethod, type SimpleReview, type StoredReviewDraft } from "./simple.ts";
 
 interface WorkflowJob {
   request_text: string;
@@ -73,12 +74,13 @@ interface WorkflowJob {
   brief_selections: Selection[] | null;
   expires_at: Date;
   active_attempt_id: string | null;
+  method: AskMethod;
 }
 
 async function readJob(env: Env, params: WorkflowParams): Promise<WorkflowJob | null> {
   const result = await database(env).query<WorkflowJob>(
     `SELECT j.request_text, j.corpus_version, j.corpus_sha256, j.assessment_state, j.brief_state,
-       j.assessment_result, j.brief_selections, j.expires_at, c.active_attempt_id
+       j.assessment_result, j.brief_selections, j.expires_at, c.active_attempt_id, j.method
      FROM jobs j CROSS JOIN workflow_control c WHERE j.id = $1 AND c.singleton`,
     [params.jobId],
   );
@@ -333,6 +335,49 @@ async function substageCall(
 // pipeline on the composed result. The synthesis attempt doubles as the repair
 // trigger for composed-draft repairs because the composed wire has no single
 // producing attempt (claimSourceIndex tracks per-claim provenance).
+// Simple prototype: one draft and one annotating review on the same durable, cached and
+// reconciled call ledger (base indexes 1 and 2). A failed review with a known outcome
+// leaves the draft visible as not reviewed; an uncertain dispatch still stops for
+// reconciliation. The stored result is an unchecked review draft, never assessment_result.
+async function simpleAssessmentPhase(
+  env: Env, params: WorkflowParams, step: WorkflowStep, request: string, corpus: CorpusSnapshot,
+): Promise<StoredReviewDraft> {
+  const scheme = phaseCallScheme(params.phase);
+  await setStage(env, params, "drafting");
+  const draftAttempt = await loadStageAttempt(env, await paidStep(env, params, step, "simple-draft", 1, "simple_draft", simpleDraftPrompt(request, corpus), scheme));
+  if (draftAttempt.state !== "complete" || !draftAttempt.output) throw new ModelCallError("MODEL_OUTPUT_SCHEMA_INVALID", null, false);
+  const draft = simpleDraftSchema(request, corpus).parse(draftAttempt.output);
+  await setStage(env, params, "support_review");
+  let review: SimpleReview | null = null;
+  let reviewErrorCode: string | null = null;
+  try {
+    const reviewAttempt = await loadStageAttempt(env, await paidStep(env, params, step, "simple-review", 2, "simple_review", simpleReviewPrompt(request, corpus, draft), scheme));
+    if (reviewAttempt.state === "complete" && reviewAttempt.output) review = simpleReviewSchema(request, draft).parse(reviewAttempt.output);
+    else reviewErrorCode = "MODEL_OUTPUT_SCHEMA_INVALID";
+  } catch (error) {
+    if (error instanceof ReconciliationRequired || (error instanceof ModelCallError && error.uncertain)) throw error;
+    reviewErrorCode = error instanceof ModelCallError ? error.code : "REVIEW_FAILED";
+  }
+  return { draft, review, reviewErrorCode };
+}
+
+async function finishSimplePhase(env: Env, params: WorkflowParams, result: StoredReviewDraft): Promise<void> {
+  await transaction(database(env), async (client) => {
+    const control = await client.query<{ active_attempt_id: string | null }>(
+      "SELECT active_attempt_id FROM workflow_control WHERE singleton FOR UPDATE",
+    );
+    if (control.rows[0]?.active_attempt_id !== params.attemptId) throw new Error("WORKFLOW_OWNERSHIP_CHANGED");
+    const updated = await client.query(
+      `UPDATE jobs SET assessment_state = 'ready', assessment_finished_at = now(), review_draft = $2::jsonb,
+         error_code = NULL, stage = 'ready'
+       WHERE id = $1 AND method = 'simple' AND assessment_state = 'running' AND expires_at > clock_timestamp() RETURNING id`,
+      [params.jobId, JSON.stringify(result)],
+    );
+    if (!updated.rowCount) throw new Error("PHASE_FINISH_STATE_INVALID");
+    await client.query("UPDATE workflow_control SET active_attempt_id = NULL, updated_at = now() WHERE singleton AND active_attempt_id = $1", [params.attemptId]);
+  });
+}
+
 async function checkedAssessmentPhase(
   env: Env,
   params: WorkflowParams,
@@ -692,12 +737,15 @@ export class MemoryBankWorkflow extends WorkflowEntrypoint<Env, WorkflowParams |
       await startPhase(this.env, params);
       const corpus = await loadCorpus(this.env);
       if (corpus.manifest.corpusVersion !== job.corpus_version || corpus.manifestSha256 !== job.corpus_sha256) throw new Error("CORPUS_CHANGED");
-      if (params.phase === "assessment") {
+      if (params.phase === "assessment" && job.method === "simple") {
+        await finishSimplePhase(this.env, params, await simpleAssessmentPhase(this.env, params, step, job.request_text, corpus));
+        try { await publishPendingOutbox(this.env); } catch {}
+      } else if (params.phase === "assessment") {
         const checked = await checkedAssessmentPhase(this.env, params, step, job.request_text, corpus);
         await finishPhase(this.env, params, checked);
         try { await publishPendingOutbox(this.env); } catch {}
       } else {
-        if (job.assessment_state !== "ready" || !job.assessment_result || !job.brief_selections?.length) throw new Error("BRIEF_PREREQUISITE_MISSING");
+        if (job.method !== "checked" || job.assessment_state !== "ready" || !job.assessment_result || !job.brief_selections?.length) throw new Error("BRIEF_PREREQUISITE_MISSING");
         const request = job.request_text;
         const selections = job.brief_selections;
         const assessment = revalidateAssessment(job.assessment_result, request, corpus);

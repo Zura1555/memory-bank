@@ -2437,7 +2437,7 @@ test("agreed operational acceptance constraints establish no useful precedent an
     assessment_finished_at: null,
     brief_queued_at: null,
     brief_processing_started_at: null,
-    brief_finished_at: null,
+    brief_finished_at: null, method: "checked", review_draft: null,
   };
   job.assessment_result = revalidateAssessment(job.assessment_result!, job.request_text, corpus);
   const view = jobView(job);

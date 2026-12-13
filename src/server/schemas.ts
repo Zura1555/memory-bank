@@ -139,6 +139,7 @@ const briefItem = z.strictObject({
 export const requestSchema = z.strictObject({
   request: z.string().trim().min(1).max(16 * 1024),
   attachmentIds: z.array(z.uuid()).max(5).optional(),
+  method: z.enum(["checked", "simple"]).optional(),
 }).superRefine(({ request }, ctx) => {
   try { requestSpans(request); } catch {
     ctx.addIssue({ code: "custom", path: ["request"], message: "A request must have quotation spans no longer than 500 UTF-16 units without splitting a word." });

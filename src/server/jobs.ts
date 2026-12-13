@@ -6,6 +6,7 @@ import { capabilityHash } from "./auth.ts";
 import { HttpFailure } from "./errors.ts";
 import { EvidenceUnavailable, loadCorpus } from "./corpus.ts";
 import { revalidateAssessment, revalidateBrief, withAssessmentConstraintFloor } from "./gates.ts";
+import { reviewDraftView, type AskMethod, type ReviewDraftView, type StoredReviewDraft } from "./simple.ts";
 
 export interface JobRecord {
   id: string;
@@ -27,6 +28,8 @@ export interface JobRecord {
   brief_queued_at: Date | null;
   brief_processing_started_at: Date | null;
   brief_finished_at: Date | null;
+  method: AskMethod;
+  review_draft: StoredReviewDraft | null;
 }
 
 export async function failActivePhase(env: Env, params: WorkflowParams, code: string, uncertain = false): Promise<void> {
@@ -64,7 +67,7 @@ export async function ownedJob(pool: Pool, jobId: string, hash: Buffer): Promise
     `SELECT id, request_text, corpus_version, corpus_sha256, stage, assessment_state, brief_state, assessment_result, brief_result,
        brief_selections, error_code, created_at, expires_at, assessment_queued_at,
        assessment_processing_started_at, assessment_finished_at, brief_queued_at,
-       brief_processing_started_at, brief_finished_at
+       brief_processing_started_at, brief_finished_at, method, review_draft
      FROM jobs WHERE id = $1 AND capability_hash = $2`,
     [jobId, hash],
   );
@@ -164,6 +167,10 @@ export async function getOwnedJob(env: Env, jobId: string, authorization: string
     }
   }
   const view = jobView(job);
+  if (job.method === "simple") {
+    view.method = "simple";
+    if (job.assessment_state === "ready" && job.review_draft) view.reviewDraft = await pinnedReviewDraft(env, job);
+  }
   if (view.error) {
     const closed = new Set(["failed", "reconciliation_required"]);
     const assessmentFailed = closed.has(job.assessment_state);
@@ -195,4 +202,20 @@ export async function getOwnedJob(env: Env, jobId: string, authorization: string
     }
   }
   return view;
+}
+
+// The simple prototype's draft is re-derived from the pinned corpus on every read, so its
+// citations and coverage are rechecked rather than trusted from storage.
+async function pinnedReviewDraft(env: Env, job: JobRecord): Promise<ReviewDraftView> {
+  const corpus = await loadCorpus(env);
+  if (corpus.manifest.corpusVersion !== job.corpus_version || corpus.manifestSha256 !== job.corpus_sha256) {
+    throw new EvidenceUnavailable("The job's pinned corpus revision is unavailable.");
+  }
+  return reviewDraftView(job.review_draft!, job.request_text, corpus);
+}
+
+export async function ownedReviewDraft(env: Env, jobId: string, authorization: string | null): Promise<{ request: string; view: ReviewDraftView }> {
+  const job = await ownedJob(database(env), jobId, await capabilityHash(authorization));
+  if (job.method !== "simple" || job.assessment_state !== "ready" || !job.review_draft) throw new HttpFailure(409, "REVIEW_DRAFT_NOT_READY");
+  return { request: job.request_text, view: await pinnedReviewDraft(env, job) };
 }

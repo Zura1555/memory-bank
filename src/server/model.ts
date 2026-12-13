@@ -4,12 +4,14 @@ import type { RepairIssue } from "./repair.ts";
 import { assessmentDraftSchema, briefDraftSchema, openRouterSchema, reviewSchema } from "./schemas.ts";
 import type { AssessmentOutput, AssessmentReview, BriefDraft, BriefItemDraftOutput, BriefItemReviewOutput, BriefSynthesisReviewOutput, CaseDraftOutput, CaseReviewOutput, RequestParseOutput, SupportReview, SynthesisDraftOutput, SynthesisReviewOutput } from "./schemas.ts";
 import type { StagePrompt } from "./prompts.ts";
+import type { SimpleDraft, SimpleReview } from "./simple.ts";
 import { MODEL_REQUEST_TIMEOUT_MS } from "./model-deadlines.ts";
 
 export type ModelStage = "assessment_draft" | "assessment_review" | "brief_draft" | "brief_review"
   | "request_parse" | "case_draft" | "synthesis_draft"
   | "case_review" | "synthesis_review"
-  | "brief_item_draft" | "brief_item_review" | "brief_synthesis_review";
+  | "brief_item_draft" | "brief_item_review" | "brief_synthesis_review"
+  | "simple_draft" | "simple_review";
 
 export interface ModelUsage {
   promptTokens: number | null;
@@ -211,6 +213,8 @@ function resultSchema(stage: ModelStage, prompt: StagePrompt) {
     case "brief_item_draft":
     case "brief_item_review":
     case "brief_synthesis_review":
+    case "simple_draft":
+    case "simple_review":
       if (!prompt.responseSchema) throw new ModelCallError("MODEL_RESPONSE_SCHEMA_UNAVAILABLE", null, false);
       return prompt.responseSchema;
     case "assessment_review":
@@ -226,7 +230,8 @@ function resultSchema(stage: ModelStage, prompt: StagePrompt) {
 export type StageOutput = AssessmentOutput | AssessmentReview | BriefDraft | SupportReview
   | RequestParseOutput | CaseDraftOutput | SynthesisDraftOutput
   | CaseReviewOutput | SynthesisReviewOutput
-  | BriefItemDraftOutput | BriefItemReviewOutput | BriefSynthesisReviewOutput;
+  | BriefItemDraftOutput | BriefItemReviewOutput | BriefSynthesisReviewOutput
+  | SimpleDraft | SimpleReview;
 
 function knownReportedCost(usage: ModelUsage | null): usage is ModelUsage & { reportedCostUsd: number } {
   return usage !== null && typeof usage.reportedCostUsd === "number"

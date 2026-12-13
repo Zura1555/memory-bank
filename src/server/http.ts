@@ -5,7 +5,8 @@ import { createAssessmentJob, startBrief } from "./admission.ts";
 import { capabilityHash } from "./auth.ts";
 import { exactOriginal, exactPassage, EvidenceUnavailable, knowledgeCards, loadCorpus } from "./corpus.ts";
 import { HttpFailure } from "./errors.ts";
-import { getOwnedJob } from "./jobs.ts";
+import { getOwnedJob, ownedReviewDraft } from "./jobs.ts";
+import { reviewDraftMarkdown, simpleMethodEnabled } from "./simple.ts";
 import { requestSchema, startBriefSchema, passageSearchSchema, uploadUrlSchema } from "./schemas.ts";
 import { exportStarterPack, starterPackMarkdown } from "./packs.ts";
 import { searchPassages } from "./search.ts";
@@ -240,7 +241,8 @@ app.post("/api/jobs", async (c) => {
   const request = body.data.attachmentIds?.length
     ? await attachmentRequest(c.env, await uploadOwner(c.req.header("Authorization") ?? null), body.data.request, body.data.attachmentIds)
     : body.data.request;
-  return c.json(await createAssessmentJob(c.env, request), 202);
+  if (body.data.method === "simple" && !simpleMethodEnabled(c.env)) throw new HttpFailure(400, "SIMPLE_METHOD_NOT_ENABLED");
+  return c.json(await createAssessmentJob(c.env, request, body.data.method ?? "checked"), 202);
 });
 
 app.get("/api/jobs/:jobId", async (c) => {
@@ -257,6 +259,17 @@ app.get("/api/jobs/:jobId/pack/:format", async (c) => {
     headers: {
       "Content-Type": format === "json" ? "application/json; charset=UTF-8" : "text/markdown; charset=UTF-8",
       "Content-Disposition": `attachment; filename="starter-pack-${jobId}.${format === "json" ? "json" : "md"}"`,
+    },
+  });
+});
+
+app.get("/api/jobs/:jobId/review-draft/markdown", async (c) => {
+  const jobId = checkedRouteId(c.req.param("jobId"), "JOB_NOT_FOUND");
+  const { request, view } = await ownedReviewDraft(c.env, jobId, c.req.header("Authorization") ?? null);
+  return new Response(reviewDraftMarkdown(view, request), {
+    headers: {
+      "Content-Type": "text/markdown; charset=UTF-8",
+      "Content-Disposition": `attachment; filename="unchecked-review-draft-${jobId}.md"`,
     },
   });
 });

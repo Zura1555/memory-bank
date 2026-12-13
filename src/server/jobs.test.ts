@@ -10,7 +10,7 @@ test("reversed phase clocks cannot report a fabricated zero-duration result", ()
     assessment_result: null, brief_result: null, brief_selections: null,
     created_at: at(0), expires_at: at(86_400_000),
     assessment_queued_at: at(0), assessment_processing_started_at: at(1_000), assessment_finished_at: at(4_000),
-    brief_queued_at: at(5_000), brief_processing_started_at: at(8_000), brief_finished_at: at(7_000),
+    brief_queued_at: at(5_000), brief_processing_started_at: at(8_000), brief_finished_at: at(7_000), method: "checked", review_draft: null,
   };
   const reversedFinish = jobView(job, at(10_000).getTime());
   assert.equal(reversedFinish.assessmentQueueWaitMs, 1_000);

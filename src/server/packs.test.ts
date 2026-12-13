@@ -93,7 +93,7 @@ async function fixture() {
   const job: JobRecord = {
     id: "00000000-0000-4000-8000-000000000005", request_text: "client scope", corpus_version: manifest.corpusVersion, corpus_sha256: corpus.manifestSha256,
     stage: "ready", assessment_state: "ready", brief_state: "ready", assessment_result: assessment, brief_result: brief, brief_selections: selections, error_code: null,
-    created_at: new Date("2026-10-15T00:00:00Z"), expires_at: new Date("2099-10-22T00:00:00Z"), assessment_queued_at: new Date("2026-10-15T00:00:00Z"), assessment_processing_started_at: null, assessment_finished_at: null, brief_queued_at: null, brief_processing_started_at: null, brief_finished_at: null,
+    created_at: new Date("2026-10-15T00:00:00Z"), expires_at: new Date("2099-10-22T00:00:00Z"), assessment_queued_at: new Date("2026-10-15T00:00:00Z"), assessment_processing_started_at: null, assessment_finished_at: null, brief_queued_at: null, brief_processing_started_at: null, brief_finished_at: null, method: "checked", review_draft: null,
   };
   return { corpus, job };
 }

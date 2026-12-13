@@ -22,6 +22,8 @@ export interface Env {
   OPENAI_API_KEY?: string;
   ANTHROPIC_API_KEY?: string;
   OPERATOR_TOKEN?: string;
+  // "enabled" lets a request opt into the unchecked simple-reasoning prototype.
+  ASK_SIMPLE_METHOD?: string;
   HYPERDRIVE?: { connectionString: string };
   AI?: Ai;
   VECTORIZE?: Vectorize;

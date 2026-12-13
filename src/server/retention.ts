@@ -8,13 +8,13 @@ export async function expireJobContent(env: Env): Promise<void> {
          SELECT id FROM jobs
          WHERE expires_at <= clock_timestamp()
            AND (capability_hash IS NOT NULL OR request_text <> '' OR assessment_result IS NOT NULL
-             OR brief_result IS NOT NULL OR brief_selections IS NOT NULL)
+             OR brief_result IS NOT NULL OR brief_selections IS NOT NULL OR review_draft IS NOT NULL)
          ORDER BY expires_at
          LIMIT 100
          FOR UPDATE SKIP LOCKED
        )
        UPDATE jobs j SET capability_hash = NULL, request_text = '', assessment_result = NULL,
-         brief_result = NULL, brief_selections = NULL
+         brief_result = NULL, brief_selections = NULL, review_draft = NULL
        FROM batch WHERE j.id = batch.id`,
     );
     await client.query(

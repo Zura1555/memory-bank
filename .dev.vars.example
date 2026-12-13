@@ -12,3 +12,6 @@ OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 OPENCODE_API_KEY=
 OPERATOR_TOKEN=
+# Optional: "enabled" lets POST /api/jobs accept {"method":"simple"} for the unchecked simple-reasoning prototype.
+# Leave unset to keep every request on the default checked path. Production does not declare this binding.
+ASK_SIMPLE_METHOD=

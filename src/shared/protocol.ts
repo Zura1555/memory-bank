@@ -268,6 +268,9 @@ export interface JobView {
   briefProcessingMs: number | null;
   assessment?: AssessmentResult;
   brief?: BriefResult;
+  // Only for the opt-in simple prototype: an unchecked review draft, never a checked result.
+  method?: "simple";
+  reviewDraft?: object;
   error?: {
     code: string;
     message: string;

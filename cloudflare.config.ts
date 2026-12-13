@@ -34,6 +34,7 @@ export default defineConfig(({ mode }) => ({
         ANTHROPIC_API_KEY: bindings.secret(),
         OPENCODE_API_KEY: bindings.secret(),
         OPERATOR_TOKEN: bindings.secret(),
+        ASK_SIMPLE_METHOD: bindings.secret(),
       } : {}),
       HYPERDRIVE: mode !== "development" && bindings.hyperdrive({
         id: "0880749f093c4bdaab7dd377c76f68b4",

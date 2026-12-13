@@ -5,6 +5,7 @@ import type { Env } from "./env.ts";
 import { database, transaction } from "./db.ts";
 import { createCapability } from "./auth.ts";
 import { loadCorpus, loadManifest } from "./corpus.ts";
+import type { AskMethod } from "./simple.ts";
 import { HttpFailure } from "./errors.ts";
 import { ownedJob } from "./jobs.ts";
 import { validateSelections } from "./selections.ts";
@@ -34,7 +35,7 @@ async function saveOutbox(client: PoolClient, jobId: string, phase: "assessment"
   );
 }
 
-export async function createAssessmentJob(env: Env, request: string): Promise<CreateJobResponse> {
+export async function createAssessmentJob(env: Env, request: string, method: AskMethod = "checked"): Promise<CreateJobResponse> {
   const corpus = await loadManifest(env);
   if (corpus.manifest.cases.length !== 8) throw new HttpFailure(503, "CORPUS_NOT_READY");
   if (new TextEncoder().encode(request).byteLength > 16 * 1024) throw new HttpFailure(413, "REQUEST_TOO_LARGE");
@@ -44,8 +45,8 @@ export async function createAssessmentJob(env: Env, request: string): Promise<Cr
   await transaction(database(env), async (client) => {
     await reserveBudget(client);
     await client.query(
-      "INSERT INTO jobs (id, capability_hash, request_text, corpus_version, corpus_sha256, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
-      [jobId, capability.hash, request, corpus.manifest.corpusVersion, corpus.manifestSha256, expiresAt],
+      "INSERT INTO jobs (id, capability_hash, request_text, corpus_version, corpus_sha256, expires_at, method) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+      [jobId, capability.hash, request, corpus.manifest.corpusVersion, corpus.manifestSha256, expiresAt, method],
     );
     await saveOutbox(client, jobId, "assessment", 1);
   });
@@ -64,6 +65,7 @@ function sameSelections(left: Selection[] | null, right: Selection[]): boolean {
 export async function startBrief(env: Env, jobId: string, capability: Buffer, selections: Selection[]): Promise<StartBriefResponse> {
   const pool = database(env);
   const preflightJob = await ownedJob(pool, jobId, capability);
+  if (preflightJob.method === "simple") throw new HttpFailure(409, "UNCHECKED_REVIEW_DRAFT");
   if (preflightJob.assessment_state !== "ready" || !preflightJob.assessment_result) throw new HttpFailure(409, "ASSESSMENT_NOT_READY");
   const normalizedInput = normalizedSelections(selections);
   if (preflightJob.brief_state === "reconciliation_required") throw new HttpFailure(409, "RECONCILIATION_REQUIRED");
