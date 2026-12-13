@@ -57,6 +57,8 @@ The sections below retain detailed local setup, qualification, and operations gu
 
 ## Local setup
 
+On Amp orbs, setup installs the dependencies and publishes the checked-in fictional corpus to local storage. Run `amp orb services ensure` to start PostgreSQL and open the **Memory Bank (local)** portal without Cloudflare credentials. For ingestion work, activate the prepared Python environment with `. .venv/bin/activate`. Fresh ledgers start with paid admission disabled, and the portal does not use remote AI or Vectorize bindings.
+
 1. Install Node.js 22.18+ (verified with 24.19), Python 3.12+, and Docker Compose. Run `npm ci`.
 2. Create a Python environment and install the offline parsers:
 

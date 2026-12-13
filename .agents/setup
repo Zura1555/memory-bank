@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo 'Checking the orb toolchain'
+node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 18)) throw new Error("Node.js 22.18+ is required")'
+python3 -c 'import sys; sys.exit("Python 3.12+ is required") if sys.version_info < (3, 12) else None'
+command -v uv >/dev/null
+
+node_stamp=node_modules/.amp-install-key
+node_key=$({ sha256sum package.json package-lock.json; node --version; npm --version; } | sha256sum)
+if [[ ! -x node_modules/.bin/cf || ! -x node_modules/.bin/tsc || ! -f "$node_stamp" || $(<"$node_stamp") != "$node_key" ]]; then
+  echo 'Installing JavaScript dependencies from package-lock.json'
+  time npm ci --prefer-offline --no-audit --no-fund
+  printf '%s\n' "$node_key" > "$node_stamp"
+else
+  echo 'Reusing JavaScript dependencies from the snapshot'
+fi
+
+echo 'Preparing the Python ingestion environment'
+if [[ ! -x .venv/bin/python ]]; then
+  uv venv --python python3 .venv
+fi
+time uv pip install --python .venv/bin/python -r ingestion/requirements.txt
+
+echo 'Preparing Docker and the PostgreSQL image'
+if ! docker compose version >/dev/null 2>&1; then
+  time sudo -n apt-get update -qq
+  time sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-plugin
+fi
+sudo -n systemctl enable --now docker
+# Resolve the image from Compose so a version bump there also warms the new image.
+if ! sudo -n docker image inspect "$(docker compose config --images postgres)" >/dev/null 2>&1; then
+  time sudo -n docker compose pull postgres
+fi
+
+corpus_stamp=.cloudflare/state/.amp-corpus-key
+corpus_key=$({ find corpus -type f -print0 | sort -z | xargs -0 sha256sum; sha256sum ingestion/publish_corpus.py; printf '%s\n' "$node_key"; } | sha256sum)
+if [[ ! -f "$corpus_stamp" || $(<"$corpus_stamp") != "$corpus_key" ]]; then
+  echo 'Seeding the local fictional corpus'
+  time npm run publish:corpus
+  printf '%s\n' "$corpus_key" > "$corpus_stamp"
+else
+  echo 'Reusing the local fictional corpus from the snapshot'
+fi

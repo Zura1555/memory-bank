@@ -14,5 +14,8 @@ ingestion/audit.json
 .wrangler/
 .cloudflare/
 .local/
-.agents/
+.amp/portals/
+.agents/*
+!.agents/setup
+!.agents/resume
 skills-lock.json

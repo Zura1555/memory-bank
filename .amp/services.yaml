@@ -1,0 +1,13 @@
+services:
+  postgres:
+    command: exec sudo -n docker compose up postgres
+    port: 5433
+  memory-bank:
+    command: npm exec cf build -- --mode development && exec npm exec vite preview -- --mode development --host 127.0.0.1 --port "$PORT" --strictPort
+    port: 8787
+    health: /api/health
+    env:
+      CLOUDFLARE_VITE_FORCE_LOCAL: "true"
+    portal:
+      url: /
+      title: Memory Bank (local)

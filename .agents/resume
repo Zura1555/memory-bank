@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Preserve local overrides and keep credentials out of shared setup snapshots.
+if [[ ! -e .dev.vars && ! -L .dev.vars ]]; then
+  umask 077
+  cp -- .dev.vars.example .dev.vars
+fi
