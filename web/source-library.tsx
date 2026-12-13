@@ -1,10 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button } from "@base-ui/react/button";
 import { Dialog } from "@base-ui/react/dialog";
-import type { PassageView, SourceCatalogEntry, SourceRef } from "../src/shared/protocol";
+import type { PassageView, SourceCatalogEntry } from "../src/shared/protocol";
 import { uploadStateLabels, type PrivateSource, type PrivateSourceDetail, type SourceIndexStatus } from "../src/shared/uploads";
 import { isPassage } from "../src/ui/passage";
-import { locationEntries, passageNavCaption } from "../src/ui/source-labels";
+import { QuotedText, isStructuralPassage, loadPassage, passageLabel } from "./passage-text";
 import { UploadPicker, usePrivateUploads } from "./uploads";
 import "./sources.css";
 
@@ -21,9 +21,6 @@ function fileLabel(type: string) {
   if (type.startsWith("image/")) return "Image";
   return ({ "text/html": "Webpage", "text/markdown": "MD", "text/plain": "TXT", "text/csv": "CSV" } as Record<string, string>)[type] ?? type;
 }
-function sourceKindLabel(kind: string) {
-  return ({ native: "Native text", ocr_transcription: "Audited OCR transcription", visual_observation: "Audited visual observation", visual_interpretation: "Audited visual interpretation" } as Record<string, string>)[kind] ?? kind.replaceAll("_", " ");
-}
 function Icon({ name }: { name: "add" | "close" | "search" | "open" | "download" | "lock" | "public" | "note" | "move" | "delete" | "left" | "right" | "sort" | "more" }) {
   const paths = { add: "M12 5v14M5 12h14", close: "m6 6 12 12M6 18 18 6", search: "m21 21-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0", open: "M14 3h7v7m0-7L10 14M10 3H3v18h18v-7", download: "M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4", lock: "M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5zm7 4v3", public: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18", note: "M14 3H4v18h16V9m-6-6v6h6M8 13h8m-8 4h5", move: "M3 7V4h7l2 3h9v13H3zm6 7h8m-3-3 3 3-3 3", delete: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7", left: "m15 5-7 7 7 7", right: "m9 5 7 7-7 7", sort: "M8 4v16m-4-4 4 4 4-4M16 20V4m-4 4 4-4 4 4", more: "M5 12h.01M12 12h.01M19 12h.01" };
   return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
@@ -39,9 +36,9 @@ function Visibility({ privateSource }: { privateSource: boolean }) {
   return <span className={`source-visibility ${privateSource ? "is-private" : "is-public"}`}><Icon name={privateSource ? "lock" : "public"} />{privateSource ? "Private" : "Public · fictional"}</span>;
 }
 
-export function SourceLibrary({ sources, indexStatus, inspect, loading, error }: {
+export function SourceLibrary({ sources, indexStatus, loading, error, onSearchMeaning }: {
   sources: SourceCatalogEntry[]; indexStatus: Record<string, SourceIndexStatus> | null;
-  inspect: (ref: SourceRef) => void; loading: boolean; error: boolean;
+  loading: boolean; error: boolean; onSearchMeaning: (query: string) => void;
 }) {
   const library = usePrivateUploads();
   const { focusedId, setFocusedId } = library;
@@ -56,12 +53,14 @@ export function SourceLibrary({ sources, indexStatus, inspect, loading, error }:
   const [tab, setTab] = useState<Tab>("Overview");
   const [relatedView, setRelatedView] = useState<"list" | "map">("list");
   const mapViewport = useRef<MapViewport | null>(null);
-  const [showUpload, setShowUpload] = useState(false);
+  const [showUpload, setShowUpload] = useState(() => new URLSearchParams(window.location.search).has("add"));
   const [pointerMotion, setPointerMotion] = useState(false);
   const [bulkAction, setBulkAction] = useState<{ kind: "delete" | "move"; open: boolean }>({ kind: "move", open: false });
   const [targetCase, setTargetCase] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [focusPassage, setFocusPassage] = useState<string | null>(null);
+  const textMatches = useDocumentTextMatches(sources, query, caseId);
   const detailElement = useRef<HTMLElement>(null);
   const libraryHeading = useRef<HTMLHeadingElement>(null);
   const caseOptions = useMemo(() => [...new Map(sources.map((source) => [source.caseId, source.caseTitle])).entries()], [sources]);
@@ -69,7 +68,7 @@ export function SourceLibrary({ sources, indexStatus, inspect, loading, error }:
     const caseTitles = new Map(caseOptions);
     return [
       ...library.sources.map((source) => ({ key: `private:${source.id}`, title: source.name, caseId: source.caseId ?? "", group: caseTitles.get(source.caseId ?? "") ?? "Unassigned", type: source.mimeType, date: source.createdAt, status: uploadStateLabels[source.state], privateSource: source })),
-      ...sources.map((source) => ({ key: `corpus:${source.versionId}`, title: source.title, caseId: source.caseId, group: source.caseTitle, type: source.mimeType, date: source.statedDate ?? "", status: source.availability === "available" ? indexStatus?.[source.versionId] === "indexed" ? "Indexed" : indexStatus?.[source.versionId] === "partial" ? "Partially indexed" : indexStatus?.[source.versionId] === "pending" ? "Not indexed" : "Index unconfirmed" : source.availability === "incomplete" ? "Needs review" : "Unavailable", corpusSource: source })),
+      ...sources.map((source) => ({ key: `corpus:${source.versionId}`, title: source.title, caseId: source.caseId, group: source.caseTitle, type: source.mimeType, date: source.statedDate ?? "", status: source.availability === "available" ? indexStatus?.[source.versionId] === "indexed" ? "Indexed" : indexStatus?.[source.versionId] === "partial" ? "Partially indexed" : indexStatus?.[source.versionId] === "pending" ? "Not yet searchable" : "Readable" : source.availability === "incomplete" ? "Needs review" : "Unavailable", corpusSource: source })),
     ];
   }, [sources, library.sources, indexStatus, caseOptions]);
   const filtered = resources.filter((source) => (!space || Boolean(source.privateSource) === (space === "private")) && (!caseId || source.caseId === caseId) && (!type || fileLabel(source.type) === type) && (!status || source.status === status)
@@ -80,7 +79,11 @@ export function SourceLibrary({ sources, indexStatus, inspect, loading, error }:
   const allPrivate = checkedResources.length > 0 && checkedResources.every((source) => source.privateSource);
   const reset = () => { setQuery(""); setSpace(""); setCaseId(""); setType(""); setStatus(""); };
   const activeFilters = Boolean(query || space || caseId || type || status);
-  const select = (key: string, nextTab: Tab = "Overview") => { setSelected(key); setTab(nextTab); };
+  const select = (key: string, nextTab?: Tab, passageId: string | null = null) => {
+    setFocusPassage(passageId);
+    setSelected(key);
+    setTab(nextTab ?? (resources.find((resource) => resource.key === key)?.corpusSource?.availability === "available" ? "Content" : "Overview"));
+  };
   const close = () => {
     const key = selected;
     setSelected(null);
@@ -118,42 +121,52 @@ export function SourceLibrary({ sources, indexStatus, inspect, loading, error }:
     onClickCapture={(event) => setPointerMotion(event.detail > 0)}
     onKeyDownCapture={() => setPointerMotion(false)}>
     <div className="sources-collection">
-      <header className="sources-heading"><div><h1 id="sources-title" ref={libraryHeading} tabIndex={-1}>Sources</h1><p>Find, manage, and explore your source documents.</p></div>
-        <Button className="primary-button sources-add" onClick={() => setShowUpload(true)}><Icon name="add" />Add source</Button></header>
+      <header className="sources-heading"><div><h1 id="sources-title" ref={libraryHeading} tabIndex={-1}>Sources</h1><p>Open a fictional case file to read the original evidence, or add a private source for your own request.</p></div>
+        <Button className="secondary-button sources-add" onClick={() => setShowUpload(true)}><Icon name="add" />Add private source</Button></header>
       <div className="sources-toolbar" role="search" aria-label="Filter sources">
-        <label className="sources-query"><Icon name="search" /><span className="visually-hidden">Search sources</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search sources or case names…" /></label>
-        <label><span className="visually-hidden">Space</span><select aria-label="Space" value={space} onChange={(event) => setSpace(event.target.value)}><option value="">All spaces</option><option value="public">Public corpus</option><option value="private">Private uploads</option></select></label>
+        <label className="sources-query"><Icon name="search" /><span className="visually-hidden">Search sources</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search titles, cases, and document text…" /></label>
+        <label><span className="visually-hidden">Source collection</span><select aria-label="Source collection" value={space} onChange={(event) => setSpace(event.target.value)}><option value="">All sources</option><option value="public">Fictional case files</option><option value="private">Private uploads</option></select></label>
         <label><span className="visually-hidden">Case</span><select aria-label="Case" value={caseId} onChange={(event) => setCaseId(event.target.value)}><option value="">All cases</option>{caseOptions.map(([id, title]) => <option key={id} value={id}>{title}</option>)}</select></label>
-        <label><span className="visually-hidden">File type</span><select aria-label="File type" value={type} onChange={(event) => setType(event.target.value)}><option value="">File type</option>{[...new Set(resources.map((source) => fileLabel(source.type)))].sort().map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label><span className="visually-hidden">Processing status</span><select aria-label="Processing status" value={status} onChange={(event) => setStatus(event.target.value)}><option value="">Status</option>{[...new Set(resources.map((source) => source.status))].sort().map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label className="sources-sort"><span className="visually-hidden">Sort sources</span><select aria-label="Sort sources" value={sort} onChange={(event) => setSort(event.target.value)}><option value="recent">Most recent</option><option value="oldest">Oldest first</option><option value="name">Title A–Z</option></select></label>
-        <button className="text-button sources-reset" type="button" disabled={!activeFilters} onClick={reset}>Reset filters</button>
+        {activeFilters && <button className="text-button sources-reset" type="button" onClick={reset}>Reset filters</button>}
+        <details className="sources-more-filters"><summary>More filters &amp; sort{(type || status) && ` (${Number(Boolean(type)) + Number(Boolean(status))} active)`}</summary><div>
+          <label>File type<select value={type} onChange={(event) => setType(event.target.value)}><option value="">All types</option>{[...new Set(resources.map((source) => fileLabel(source.type)))].sort().map((value) => <option key={value}>{value}</option>)}</select></label>
+          <label>Processing status<select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All statuses</option>{[...new Set(resources.map((source) => source.status))].sort().map((value) => <option key={value}>{value}</option>)}</select></label>
+          <label>Sort by<select value={sort} onChange={(event) => setSort(event.target.value)}><option value="recent">Most recent</option><option value="oldest">Oldest first</option><option value="name">Title A–Z</option></select></label>
+        </div></details>
       </div>
       {library.error && <p className="notice notice-error" role="alert">{library.error} <button className="text-button" onClick={() => void library.refresh()}>Refresh</button></p>}
       {error && <p className="notice notice-error" role="alert">The public source inventory could not be verified. Reload to try again. Private files remain separate.</p>}
-      <div className="sources-list-summary"><span role="status">{loading ? "Loading public sources…" : `${filtered.length} of ${resources.length} sources`}</span><span>Indexing is not evidence approval</span></div>
+      <div className="sources-list-summary" role="status">{loading ? "Loading fictional case files…" : activeFilters ? `${filtered.length} of ${resources.length} sources` : `${error ? "Case files unavailable" : `${sources.length} fictional case files`} · ${library.sources.length} private uploads`}</div>
       {checkedResources.length > 0 && <div className="sources-selection"><strong>{checkedResources.length} selected</strong><button className="text-button" onClick={() => setChecked([])}>Clear selection</button><button className="secondary-button" disabled={!allPrivate} onClick={() => { setBulkAction({ kind: "move", open: true }); setActionError(null); }}>Move to case</button><button className="secondary-button source-danger" disabled={!allPrivate} onClick={() => { setBulkAction({ kind: "delete", open: true }); setActionError(null); }}>Delete</button>{!allPrivate && <small>Public corpus sources are read-only.</small>}</div>}
       <div className="sources-table-wrap"><table className="sources-table"><caption className="visually-hidden">Source documents</caption><thead><tr>
         <th className="source-check"><input aria-label="Select all visible sources" type="checkbox" checked={filtered.length > 0 && filtered.every((source) => checked.includes(source.key))} ref={(element) => { if (element) element.indeterminate = filtered.some((source) => checked.includes(source.key)) && !filtered.every((source) => checked.includes(source.key)); }} onChange={(event) => setChecked(event.target.checked ? [...new Set([...checked, ...filtered.map((source) => source.key)])] : checked.filter((key) => !filtered.some((source) => source.key === key)))} /></th>
-        <th scope="col" className="source-title-cell" aria-sort={sort === "name" ? "ascending" : "none"}><button onClick={() => setSort(sort === "name" ? "recent" : "name")}>Title <Icon name="sort" /></button></th><th scope="col" className="source-case-cell">Case / Space</th><th scope="col" className="source-type-cell">Type</th><th scope="col" className="source-date-cell" aria-sort={sort === "recent" ? "descending" : sort === "oldest" ? "ascending" : "none"}><button onClick={() => setSort(sort === "recent" ? "oldest" : "recent")}>Date <Icon name="sort" /></button></th><th scope="col" className="source-status-cell">Status</th><th scope="col" className="source-visibility-cell">Visibility</th><th className="source-menu-cell"><span className="visually-hidden">Actions</span></th>
+        <th scope="col" className="source-title-cell" aria-sort={sort === "name" ? "ascending" : "none"}><button onClick={() => setSort(sort === "name" ? "recent" : "name")}>Document <Icon name="sort" /></button></th><th scope="col" className="source-date-cell" aria-sort={sort === "recent" ? "descending" : sort === "oldest" ? "ascending" : "none"}><button onClick={() => setSort(sort === "recent" ? "oldest" : "recent")}>Date <Icon name="sort" /></button><small className="source-date-note">Stated in the file</small></th><th className="source-menu-cell"><span className="visually-hidden">Actions</span></th>
       </tr></thead><tbody>{filtered.map((resource) => <tr key={resource.key} data-selected={selected === resource.key || undefined}>
         <td className="source-check"><input type="checkbox" aria-label={`Select ${resource.title}`} checked={checked.includes(resource.key)} onChange={(event) => setChecked(event.target.checked ? [...checked, resource.key] : checked.filter((key) => key !== resource.key))} /></td>
-        <td className="source-title-cell"><button className="source-title-button" data-source-key={resource.key} aria-pressed={selected === resource.key} onClick={() => select(resource.key)}><FileIcon type={resource.type} /><span><strong>{resource.title}</strong><small title={resource.corpusSource?.versionId}>{resource.privateSource?.sourceUrl ?? resource.privateSource?.name ?? `${resource.corpusSource!.passages.length} exact passages`}</small><span className="source-mobile-meta">{dateLabel(resource.date)} · {resource.privateSource ? "Private" : "Public · fictional"}</span></span></button></td>
-        <td className="source-case-cell"><span>{resource.group}</span><small>{resource.privateSource ? "Private sources" : "Fictional case library"}</small></td><td className="source-type-cell">{fileLabel(resource.type)}</td><td className="source-date-cell"><time dateTime={resource.date || undefined}>{dateLabel(resource.date)}</time><small>{resource.privateSource ? "This browser" : "Source-stated date"}</small></td>
-        <td className="source-status-cell"><Status value={resource.status} />{["Pending", "Extracting", "Indexing"].includes(resource.status) && <progress aria-label={`${resource.title}: ${resource.status}`} />}</td><td className="source-visibility-cell"><Visibility privateSource={Boolean(resource.privateSource)} /></td>
+        <td className="source-title-cell"><button className="source-title-button" data-source-key={resource.key} aria-pressed={selected === resource.key} onClick={() => select(resource.key)}><FileIcon type={resource.type} /><span><strong>{resource.title}</strong><small>{fileLabel(resource.type)} · {resource.group}</small>{resource.privateSource && <span className="source-mobile-meta"><Visibility privateSource /></span>}</span></button>
+          {(resource.privateSource || resource.corpusSource?.availability !== "available") && <Status value={resource.status} />}</td>
+        <td className="source-date-cell"><time dateTime={resource.date || undefined}>{dateLabel(resource.date)}</time>{resource.privateSource && <small>Date added</small>}</td>
         <td className="source-menu-cell"><details className="source-row-menu"><summary aria-label={`Actions for ${resource.title}`}><Icon name="more" /></summary><div><button onClick={() => select(resource.key, "Content")}>Open content</button>{resource.privateSource && <><button onClick={() => void library.download(resource.privateSource!)}>Download original</button><button onClick={() => select(resource.key, "Notes")}>Edit notes</button></>}{resource.corpusSource?.availability === "available" && <a href={`/api/evidence/originals/${encodeURIComponent(resource.corpusSource.versionId)}`}>Download original</a>}</div></details></td>
       </tr>)}</tbody></table></div>
-      {filtered.length === 0 && !loading && <div className="sources-empty"><Icon name="search" /><h2>{activeFilters ? "No sources found" : "Your library starts here"}</h2><p>{activeFilters ? "Try a different search or clear your filters." : "Add a private file or webpage to inspect its content alongside the public fictional library."}</p><button className="secondary-button" onClick={activeFilters ? reset : () => setShowUpload(true)}>{activeFilters ? "Reset filters" : "Add source"}</button></div>}
+      {filtered.length === 0 && !loading && (!error || activeFilters) && !(query.trim() && textMatches?.length) && <div className="sources-empty"><Icon name="search" /><h2>{query.trim() ? textMatches === null ? `Searching inside documents for “${query.trim()}”…` : `Nothing matches “${query.trim()}”` : activeFilters ? "No sources found" : "No sources yet"}</h2><p>{query.trim() ? "Titles, case names, and document text were searched. Try a shorter phrase or clear your filters." : activeFilters ? "Try a different search or clear your filters." : "Add a private file or webpage to read its content here."}</p><div className="sources-empty-actions">{query.trim() && textMatches !== null && <button className="primary-button" onClick={() => onSearchMeaning(query.trim())}>Search by meaning instead</button>}<button className="secondary-button" onClick={activeFilters ? reset : () => setShowUpload(true)}>{activeFilters ? "Reset filters" : "Add private source"}</button></div></div>}
+      {query.trim() && textMatches && textMatches.length > 0 && <section className="sources-text-matches" aria-labelledby="text-matches-title">
+        <h2 id="text-matches-title">Inside documents <span className="muted">· {textMatches.length} passage{textMatches.length === 1 ? "" : "s"} mention “{query.trim()}”</span></h2>
+        <ul>{textMatches.slice(0, 12).map(({ source, passage, index }) => <li key={passage.passageId}><button type="button" onClick={() => select(`corpus:${source.versionId}`, "Content", passage.passageId)}>
+          <span className="sources-text-match-title"><strong>{source.title}</strong><small>{source.caseTitle} · passage {index + 1}</small></span>
+          <span className="sources-text-match-excerpt"><Highlight text={snippet(passage.excerpt, query.trim())} query={query.trim()} /></span>
+        </button></li>)}</ul>
+        {textMatches.length > 12 && <p className="field-hint">Showing the first 12. Narrow the search or pick a case to see more.</p>}
+      </section>}
       <footer className="sources-library-footer"><Icon name="lock" /><p>Private files and webpages stay separate from the public corpus. Access is through this browser and expires after seven days.</p></footer>
     </div>
-    {current && <aside className="source-detail-panel" ref={detailElement} tabIndex={-1} aria-label="Source details" onKeyDown={(event) => { if (event.key === "Escape" && !(event.target instanceof HTMLTextAreaElement)) { event.stopPropagation(); close(); } }}><SourceDetail key={current.key} resource={current} sources={sources} caseOptions={caseOptions} tab={tab} setTab={setTab} relatedView={relatedView} setRelatedView={setRelatedView} mapViewport={mapViewport} inspect={inspect} close={close} select={select} pointerMotion={pointerMotion} /></aside>}
+    {current && <aside className="source-detail-panel" ref={detailElement} tabIndex={-1} aria-label="Source details" onKeyDown={(event) => { if (event.key === "Escape" && !(event.target instanceof HTMLTextAreaElement)) { event.stopPropagation(); close(); } }}><SourceDetail key={current.key} resource={current} sources={sources} caseOptions={caseOptions} tab={tab} setTab={setTab} relatedView={relatedView} setRelatedView={setRelatedView} mapViewport={mapViewport} close={close} select={select} pointerMotion={pointerMotion} focusPassage={focusPassage} /></aside>}
     <Dialog.Root open={showUpload} onOpenChange={setShowUpload}><Dialog.Portal className="source-dialog-portal" data-pointer-motion={pointerMotion || undefined}><Dialog.Backdrop className="evidence-backdrop" /><Dialog.Popup className="source-upload-dialog"><div className="source-modal-heading"><Dialog.Title>Add source</Dialog.Title><Dialog.Close className="icon-button" aria-label="Close upload"><Icon name="close" /></Dialog.Close></div><Dialog.Description className="field-hint">Add a file or public URL to your private, seven-day browser library.</Dialog.Description><UploadPicker /><div className="source-upload-receipts">{library.sources.slice(0, 5).map((source) => <div key={source.id}><FileIcon type={source.mimeType} /><span>{source.name}<small>{(source.size / 1024).toFixed(1)} KiB</small></span><Status value={uploadStateLabels[source.state]} /></div>)}</div></Dialog.Popup></Dialog.Portal></Dialog.Root>
     <Dialog.Root open={bulkAction.open} onOpenChange={(open) => { if (!open && !busy) setBulkAction((current) => ({ ...current, open: false })); }}><Dialog.Portal className="source-dialog-portal" data-pointer-motion={pointerMotion || undefined}><Dialog.Backdrop className="evidence-backdrop" /><Dialog.Popup className="source-upload-dialog"><Dialog.Title>{bulkAction.kind === "delete" ? "Delete selected sources?" : "Move selected sources to a case"}</Dialog.Title><Dialog.Description>{bulkAction.kind === "delete" ? "Originals, extracted text, and notes will be removed. Existing downloaded copies and submitted requests are not deleted." : "This organizes private uploads only. It does not publish them or turn them into checked historical evidence."}</Dialog.Description>{bulkAction.kind === "move" && <label className="source-form-field">Case<select value={targetCase} onChange={(event) => setTargetCase(event.target.value)}><option value="">Unassigned</option>{caseOptions.map(([id, title]) => <option key={id} value={id}>{title}</option>)}</select></label>}{actionError && <p className="notice notice-error" role="alert">{actionError}</p>}<div className="source-modal-actions"><button className="secondary-button" disabled={busy} onClick={() => setBulkAction((current) => ({ ...current, open: false }))}>Cancel</button><button className={bulkAction.kind === "delete" ? "secondary-button source-danger" : "primary-button"} disabled={busy || !allPrivate} onClick={() => void runBulk()}>{busy ? "Working…" : bulkAction.kind === "delete" ? "Delete sources" : "Move sources"}</button></div></Dialog.Popup></Dialog.Portal></Dialog.Root>
     <details className="sources-search-disclosure"><summary>Search private source content by meaning</summary><PrivateSourceSearch onSelect={(id) => select(`private:${id}`, "Content")} /></details>
   </section>;
 }
 
-function SourceDetail({ resource, sources, caseOptions, tab, setTab, relatedView, setRelatedView, mapViewport, inspect, close, select, pointerMotion }: { resource: Resource; sources: SourceCatalogEntry[]; caseOptions: [string, string][]; tab: Tab; setTab: (tab: Tab) => void; relatedView: "list" | "map"; setRelatedView: (view: "list" | "map") => void; mapViewport: RefObject<MapViewport | null>; inspect: (ref: SourceRef) => void; close: () => void; select: (key: string, tab?: Tab) => void; pointerMotion: boolean }) {
+function SourceDetail({ resource, sources, caseOptions, tab, setTab, relatedView, setRelatedView, mapViewport, close, select, pointerMotion, focusPassage }: { focusPassage: string | null; resource: Resource; sources: SourceCatalogEntry[]; caseOptions: [string, string][]; tab: Tab; setTab: (tab: Tab) => void; relatedView: "list" | "map"; setRelatedView: (view: "list" | "map") => void; mapViewport: RefObject<MapViewport | null>; close: () => void; select: (key: string, tab?: Tab) => void; pointerMotion: boolean }) {
   const library = usePrivateUploads();
   const { detail: loadDetail, token } = library;
   const [detail, setDetail] = useState<PrivateSourceDetail | null>(null);
@@ -168,6 +181,8 @@ function SourceDetail({ resource, sources, caseOptions, tab, setTab, relatedView
   const tabId = useId();
   const privateSource = resource.privateSource;
   const corpusSource = resource.corpusSource;
+  // Public case files are read-only and have no notes or activity of their own.
+  const visibleTabs = privateSource ? tabs : tabs.filter((name) => name !== "Notes" && name !== "Activity");
   const processing = ["Extracting", "Indexing"].includes(resource.status);
   const activityRows = useMemo(() => {
     const occurrences = new Map<string, number>();
@@ -199,25 +214,29 @@ function SourceDetail({ resource, sources, caseOptions, tab, setTab, relatedView
     catch (failure) { setError(failure instanceof Error ? failure.message : "Your changes could not be saved."); }
     finally { setBusy(false); }
   }
-  const openContent = () => setTab("Content");
+  const openContent = () => {
+    setTab("Content");
+    document.getElementById(`${tabId}-Content`)?.focus();
+  };
   return <>
-    <header className="source-detail-heading"><FileIcon type={resource.type} /><div><h2>{resource.title}</h2><p>{privateSource?.sourceUrl ?? privateSource?.name ?? `Version ${corpusSource!.versionId}`}</p></div><button className="icon-button" aria-label="Close source details" onClick={close}><Icon name="close" /></button></header>
-    <div className="source-detail-actions"><button className="secondary-button" onClick={privateSource ? privateSource.mimeType === "text/html" ? () => setTab("Content") : () => void library.download(privateSource, true) : openContent} disabled={Boolean(corpusSource && corpusSource.availability !== "available")}><Icon name="open" />{privateSource?.mimeType === "text/html" ? "Open content" : "Open"}</button>{privateSource ? <button className="secondary-button" onClick={() => void library.download(privateSource)}><Icon name="download" />Download</button> : corpusSource!.availability === "available" && <a className="secondary-button" href={`/api/evidence/originals/${encodeURIComponent(corpusSource!.versionId)}`}><Icon name="download" />Download</a>}</div>
-    <div className="source-detail-tabs" role="tablist" aria-label="Source detail sections">{tabs.map((name, index) => <button role="tab" key={name} id={`${tabId}-${name}`} aria-controls={`${tabId}-panel`} aria-selected={tab === name} tabIndex={tab === name ? 0 : -1} onClick={() => setTab(name)} onKeyDown={(event) => {
-      const next = event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
-      if (next !== null) { event.preventDefault(); setTab(tabs[next]); event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus(); }
+    <header className="source-detail-heading"><FileIcon type={resource.type} /><div><h2>{resource.title}</h2><p>{privateSource ? `Private · ${privateSource.sourceUrl ?? resource.group}` : `${resource.group} · Fictional case file`}</p></div><button className="icon-button" aria-label="Close source details" onClick={close}><Icon name="close" /></button></header>
+    <div className="source-detail-actions">{tab !== "Content" && <button className="primary-button" onClick={openContent} disabled={Boolean(corpusSource && corpusSource.availability !== "available")}>Read {privateSource ? "extracted text" : "source passages"}</button>}
+      {privateSource ? <>{privateSource.mimeType !== "text/html" && <button className="secondary-button" onClick={() => void library.download(privateSource, true)}><Icon name="open" />Open original</button>}<button className="secondary-button" onClick={() => void library.download(privateSource)}><Icon name="download" />Download original</button></> : corpusSource!.availability === "available" && <a className="secondary-button" href={`/api/evidence/originals/${encodeURIComponent(corpusSource!.versionId)}`}><Icon name="download" />Download original</a>}</div>
+    <div className="source-detail-tabs" role="tablist" aria-label="Source detail sections">{visibleTabs.map((name, index) => <button role="tab" key={name} id={`${tabId}-${name}`} aria-controls={`${tabId}-panel`} aria-selected={tab === name} tabIndex={tab === name ? 0 : -1} onClick={() => setTab(name)} onKeyDown={(event) => {
+      const next = event.key === "ArrowRight" ? (index + 1) % visibleTabs.length : event.key === "ArrowLeft" ? (index + visibleTabs.length - 1) % visibleTabs.length : event.key === "Home" ? 0 : event.key === "End" ? visibleTabs.length - 1 : null;
+      if (next !== null) { event.preventDefault(); setTab(visibleTabs[next]); event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus(); }
     }}>{name}</button>)}</div>
     <div className="source-detail-body" data-reading={tab === "Content" || undefined} role="tabpanel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} tabIndex={0}>
       {error && <p className="notice notice-error" role="alert">{error}</p>}
       {tab === "Overview" && <>
         <section className="source-about"><h3>About this source</h3><p>{privateSource ? `A private ${privateSource.sourceUrl ? "webpage capture" : "upload"} for new-client context. Review the extracted content against the original before using it in Ask.` : `Retained source material from ${resource.group}. This is a fictional case document, not a checked recommendation.`}</p></section>
-        <dl className="source-overview-grid"><div><dt>{privateSource ? "Original filename" : "Retained version"}</dt><dd>{privateSource?.name ?? corpusSource!.versionId}</dd></div><div><dt>File type</dt><dd>{fileLabel(resource.type)}{privateSource ? ` · ${(privateSource.size / 1024).toFixed(1)} KiB` : ""}</dd></div><div><dt>Case / Space</dt><dd>{resource.group}<small>{privateSource ? "Private upload · not published" : "Public fictional corpus"}</small></dd></div><div><dt>Processing status</dt><dd><Status value={resource.status} /><small>Searchability is not evidence approval.</small></dd></div><div><dt>{privateSource ? "Added" : "Source-stated date"}</dt><dd>{dateLabel(resource.date)}<small>{privateSource ? "By this browser" : "Not an upload timestamp"}</small></dd></div><div><dt>{privateSource ? "Index chunks" : "Passages"}</dt><dd>{privateSource ? privateSource.chunkCount : `${corpusSource!.passages.length} exact passages`}</dd></div><div><dt>{privateSource ? "Extraction" : "Source access"}</dt><dd>{privateSource ? privateSource.hasText ? privateSource.textKind.replaceAll("_", " ") : "Not ready" : corpusSource!.availability}<small>{privateSource ? "Not audited" : "Exact-original integrity is checked"}</small></dd></div><div><dt>Visibility</dt><dd><Visibility privateSource={Boolean(privateSource)} /><small>{privateSource ? `This browser only · expires ${dateLabel(privateSource.expiresAt)}` : "Fictional examples, not real client records"}</small></dd></div></dl>
+        <dl className="source-overview-grid"><div><dt>{privateSource ? "Original filename" : "Retained version"}</dt><dd>{privateSource?.name ?? corpusSource!.versionId}</dd></div><div><dt>File type</dt><dd>{fileLabel(resource.type)}{privateSource ? ` · ${(privateSource.size / 1024).toFixed(1)} KiB` : ""}</dd></div><div><dt>Case / Space</dt><dd>{resource.group}<small>{privateSource ? "Private upload · not published" : "Public fictional corpus"}</small></dd></div><div><dt>Processing status</dt><dd><Status value={resource.status} /></dd></div><div><dt>{privateSource ? "Added" : "Source-stated date"}</dt><dd>{dateLabel(resource.date)}<small>{privateSource ? "By this browser" : "Not an upload timestamp"}</small></dd></div><div><dt>{privateSource ? "Index chunks" : "Passages"}</dt><dd>{privateSource ? privateSource.chunkCount : `${corpusSource!.passages.length} exact passages`}</dd></div><div><dt>{privateSource ? "Extraction" : "Source access"}</dt><dd>{privateSource ? privateSource.hasText ? privateSource.textKind.replaceAll("_", " ") : "Not ready" : corpusSource!.availability}<small>{privateSource ? "Not audited" : "Exact-original integrity is checked"}</small></dd></div><div><dt>Visibility</dt><dd><Visibility privateSource={Boolean(privateSource)} /><small>{privateSource ? `This browser only · expires ${dateLabel(privateSource.expiresAt)}` : "Fictional examples, not real client records"}</small></dd></div></dl>
         {privateSource?.sourceUrl && <p className="source-source-url">Source URL: <a href={privateSource.sourceUrl} target="_blank" rel="noreferrer">{privateSource.sourceUrl}</a></p>}
         {privateSource?.warning && <p className="notice notice-warning">{privateSource.warning}</p>}{privateSource?.error && <p className="notice notice-error">{privateSource.error}</p>}
         {corpusSource && corpusSource.availability !== "available" && <p className="notice notice-warning">{corpusSource.exclusionReasons.join(" ")}</p>}
-        <div className="source-action-row">{privateSource ? <><button className="secondary-button" onClick={() => setTab("Notes")}><Icon name="note" />{privateSource.notes ? "Edit notes" : "Add note"}</button><button className="secondary-button" disabled={processing} onClick={() => { setTargetCase(resource.caseId); setAction({ kind: "move", open: true }); }}><Icon name="move" />Move to case</button><button className="secondary-button source-danger" onClick={() => setAction({ kind: "delete", open: true })}><Icon name="delete" />Delete source</button>{["Pending", "Failed", "Needs review"].includes(resource.status) && <button className="secondary-button" onClick={() => void library.process(privateSource.id)}>Process again</button>}</> : <button className="secondary-button" onClick={openContent} disabled={corpusSource!.availability !== "available"}>Read exact passages</button>}</div>
+        {privateSource && <div className="source-action-row"><button className="secondary-button" onClick={() => setTab("Notes")}><Icon name="note" />{privateSource.notes ? "Edit notes" : "Add note"}</button><button className="secondary-button" disabled={processing} onClick={() => { setTargetCase(resource.caseId); setAction({ kind: "move", open: true }); }}><Icon name="move" />Move to case</button><button className="secondary-button source-danger" onClick={() => setAction({ kind: "delete", open: true })}><Icon name="delete" />Delete source</button>{["Pending", "Failed", "Needs review"].includes(resource.status) && <button className="secondary-button" onClick={() => void library.process(privateSource.id)}>Process again</button>}</div>}
       </>}
-      {tab === "Content" && (privateSource ? detail ? detail.text ? <><p className="source-reading-note">{detail.textKind.replaceAll("_", " ")} · Unreviewed client context, not checked evidence.</p><label className="source-document-search"><Icon name="search" /><span className="visually-hidden">Search in this document</span><input type="search" placeholder="Search in this document…" value={documentQuery} onChange={(event) => setDocumentQuery(event.target.value)} /></label><article className="source-private-content">{documentQuery && !detail.text.toLocaleLowerCase().includes(documentQuery.toLocaleLowerCase()) ? <p role="status">No matching text in this document.</p> : <pre><Highlight text={detail.text} query={documentQuery} /></pre>}</article><a className="primary-button source-use-ask" href="/" onClick={() => window.dispatchEvent(new CustomEvent("memory-bank:attach-source", { detail: privateSource.id }))}>Use reviewed text in Ask</a></> : <p>Extracted content is not ready. The exact original remains available; inspect its status in Overview.</p> : !error && <p role="status">Loading private content…</p> : <CorpusReader source={corpusSource!} inspect={inspect} />)}
+      {tab === "Content" && (privateSource ? detail ? detail.text ? <><p className="source-reading-note">{detail.textKind.replaceAll("_", " ")} · Unreviewed client context, not checked evidence.</p><label className="source-document-search"><Icon name="search" /><span className="visually-hidden">Search in this document</span><input type="search" placeholder="Search in this document…" value={documentQuery} onChange={(event) => setDocumentQuery(event.target.value)} /></label><article className="source-private-content">{documentQuery && !detail.text.toLocaleLowerCase().includes(documentQuery.toLocaleLowerCase()) ? <p role="status">No matching text in this document.</p> : <pre><Highlight text={detail.text} query={documentQuery} /></pre>}</article><a className="primary-button source-use-ask" href="/" onClick={() => window.dispatchEvent(new CustomEvent("memory-bank:attach-source", { detail: privateSource.id }))}>Use reviewed text in Ask</a></> : <p>Extracted content is not ready. The exact original remains available; inspect its status in Overview.</p> : !error && <p role="status">Loading private content…</p> : <CorpusReader source={corpusSource!} focusPassage={focusPassage} />)}
       {tab === "Related" && <>
         <div className="source-related-heading"><h3>Case connections</h3><div className="source-related-view" role="group" aria-label="Related sources view">{(["list", "map"] as const).map((view) => <button key={view} type="button" aria-pressed={relatedView === view} onClick={() => setRelatedView(view)}>{view === "list" ? "List" : "Map"}</button>)}</div></div>
         <p className="source-reading-note">Sources grouped by case—not a semantic relevance or evidence-approval claim.</p>
@@ -277,7 +296,32 @@ function Highlight({ text, query }: { text: string; query: string }) {
   parts.push(text.slice(start));
   return parts;
 }
-function CorpusReader({ source, inspect }: { source: SourceCatalogEntry; inspect: (ref: SourceRef) => void }) {
+// Searches the text of every readable public passage; passages load once and are cached.
+function useDocumentTextMatches(sources: SourceCatalogEntry[], query: string, caseId: string) {
+  const [passages, setPassages] = useState<{ source: SourceCatalogEntry; passage: PassageView; index: number }[] | null>(null);
+  const wanted = query.trim().length >= 3;
+  useEffect(() => {
+    if (!wanted || passages || !sources.length) return;
+    let active = true;
+    void Promise.all(sources.filter((source) => source.availability === "available").flatMap((source) =>
+      source.passages.map(async (ref, index) => { const passage = await loadPassage(ref); return passage ? [{ source, passage, index }] : []; })))
+      .then((items) => { if (active) setPassages(items.flat()); });
+    return () => { active = false; };
+  }, [wanted, passages, sources]);
+  if (!wanted) return [];
+  if (!passages) return null;
+  const needle = query.trim().toLocaleLowerCase();
+  return passages.filter(({ source, passage }) => (!caseId || source.caseId === caseId) && passage.excerpt.toLocaleLowerCase().includes(needle));
+}
+
+function snippet(text: string, query: string) {
+  const at = text.toLocaleLowerCase().indexOf(query.toLocaleLowerCase());
+  if (at < 0 || text.length <= 180) return text;
+  const start = Math.max(0, at - 70);
+  return `${start > 0 ? "…" : ""}${text.slice(start, start + 180).trim()}${start + 180 < text.length ? "…" : ""}`;
+}
+
+function CorpusReader({ source, focusPassage }: { source: SourceCatalogEntry; focusPassage: string | null }) {
   const [passages, setPassages] = useState<PassageView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -285,23 +329,60 @@ function CorpusReader({ source, inspect }: { source: SourceCatalogEntry; inspect
   useEffect(() => {
     if (source.availability !== "available") return;
     setPassages(null); setError(null);
-    const controller = new AbortController();
+    let active = true;
     void Promise.all(source.passages.map(async (ref) => {
-      const response = await fetch(`/api/evidence/passages/${encodeURIComponent(ref.passageId)}`, { signal: controller.signal });
-      if (!response.ok) throw new Error("A retained passage could not be loaded. The reader has not substituted another source.");
-      const body: unknown = await response.json();
+      const body = await loadPassage(ref);
+      if (!body) throw new Error("A retained passage could not be loaded. The reader has not substituted another source.");
       if (!isPassage(body, ref) || body.sourceKind !== ref.sourceKind) throw new Error("A passage did not match this exact source version; its content was withheld.");
       return body;
-    })).then((items) => { if (!controller.signal.aborted) { setPassages(items); setSelected(items[0]?.passageId ?? ""); } }).catch((failure: unknown) => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Passages are unavailable."); });
-    return () => controller.abort();
-  }, [source.versionId, source.availability, source.passages]);
-  const matches = passages?.filter((passage) => passage.excerpt.toLocaleLowerCase().includes(query.toLocaleLowerCase())) ?? [];
+    })).then((items) => {
+      if (!active) return;
+      setPassages(items);
+      // Open on the requested passage, else the first passage with real content rather than the disclaimer or title.
+      setSelected(items.find((item) => item.passageId === focusPassage)?.passageId ?? items.find((item) => !isStructuralPassage(item.excerpt))?.passageId ?? items[0]?.passageId ?? "");
+    }).catch((failure: unknown) => { if (active) setError(failure instanceof Error ? failure.message : "Passages are unavailable."); });
+    return () => { active = false; };
+  }, [source.versionId, source.availability, source.passages, focusPassage]);
+  const matches = passages?.filter((passage) => `${passage.excerpt} ${passage.passageId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())) ?? [];
   const current = matches.find((passage) => passage.passageId === selected) ?? matches[0];
   const index = current ? matches.indexOf(current) : -1;
   if (source.availability !== "available") return <p className="notice notice-warning">{source.exclusionReasons.join(" ") || "This source is unavailable for inspection."}</p>;
   if (error) return <p className="notice notice-error" role="alert">{error}</p>;
   if (!passages) return <p role="status">Loading exact retained passages…</p>;
-  return <div className="source-reader"><div className="source-reader-toolbar"><label className="source-document-search"><Icon name="search" /><span className="visually-hidden">Search in this document</span><input type="search" placeholder="Search in this document…" value={query} onChange={(event) => setQuery(event.target.value)} /></label><div className="source-reader-pagination"><button className="icon-button" aria-label="Previous passage" disabled={index <= 0} onClick={() => setSelected(matches[index - 1].passageId)}><Icon name="left" /></button><span role="status">{index + 1} / {matches.length}</span><button className="icon-button" aria-label="Next passage" disabled={index < 0 || index >= matches.length - 1} onClick={() => setSelected(matches[index + 1].passageId)}><Icon name="right" /></button></div></div><div className="source-reader-layout"><nav aria-label="Document passages"><h3>Passages</h3>{matches.map((passage, passageIndex) => <button key={passage.passageId} title={passage.passageId} aria-current={current?.passageId === passage.passageId ? "true" : undefined} onClick={() => setSelected(passage.passageId)}><span>{typeof passage.location.section === "string" ? passage.location.section : `Passage ${passageIndex + 1}`}</span><small>{passageNavCaption(passage.location, passageIndex + 1)}</small></button>)}</nav>{current ? <article className="source-reader-document"><div className="source-reader-document-heading"><h3>{current.title}</h3><span>{sourceKindLabel(current.sourceKind)}</span></div><p className="source-reading-note">Fictional source · exact retained passage, not a generated summary</p><blockquote><Highlight text={current.excerpt} query={query} /></blockquote><dl className="source-location">{locationEntries(current.location).map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><button className="secondary-button" onClick={() => inspect(current)}>Inspect exact passage</button></article> : <p className="sources-reader-empty" role="status">{query ? "No matching passages. Try another phrase." : "No inspectable passages are retained."}</p>}</div></div>;
+  const name = (passage: PassageView) => passageLabel(passage, passages.indexOf(passage));
+  return <div className="source-reader">
+    <div className="source-reader-toolbar">
+      <label className="source-document-search"><Icon name="search" /><span className="visually-hidden">Search in this document</span><input type="search" placeholder="Search in this document…" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+      <div className="source-reader-pagination">
+        <button className="icon-button" aria-label="Previous passage" disabled={index <= 0} onClick={() => setSelected(matches[index - 1].passageId)}><Icon name="left" /></button>
+        <span role="status">{index + 1} / {matches.length}</span>
+        <button className="icon-button" aria-label="Next passage" disabled={index < 0 || index >= matches.length - 1} onClick={() => setSelected(matches[index + 1].passageId)}><Icon name="right" /></button>
+      </div>
+    </div>
+    <div className="source-reader-layout">
+      <nav aria-label="Document passages"><h3>Contents</h3>
+        <label className="source-reader-jump"><span className="visually-hidden">Jump to passage</span><select value={current?.passageId ?? ""} onChange={(event) => setSelected(event.target.value)}>
+          {matches.map((passage) => <option key={passage.passageId} value={passage.passageId}>{passages.indexOf(passage) + 1}. {name(passage)}</option>)}
+        </select></label>
+        <ol>{matches.map((passage) => <li key={passage.passageId} data-structural={isStructuralPassage(passage.excerpt) || undefined}><button
+          aria-current={current?.passageId === passage.passageId ? "true" : undefined} onClick={() => setSelected(passage.passageId)}>
+          <span className="source-reader-number">{passages.indexOf(passage) + 1}</span><span>{name(passage)}</span>
+          {typeof passage.location.page === "number" && <small>p. {passage.location.page}</small>}
+        </button></li>)}</ol></nav>
+      {current ? <article className="source-reader-document">
+        <p className="eyebrow">Passage {passages.indexOf(current) + 1} of {passages.length}{current.passageId === focusPassage ? " · matches your search" : ""}</p>
+        <div className="source-reader-document-heading"><h3>{name(current)}</h3></div>
+        <blockquote>{query ? <Highlight text={current.excerpt} query={query} /> : <QuotedText text={current.excerpt} />}</blockquote>
+        <details className="passage-record"><summary>Retained source details</summary>
+          <dl className="source-location">
+            <div><dt>Version</dt><dd>{source.versionId}</dd></div><div><dt>Passage</dt><dd>{current.passageId}</dd></div>
+            <div><dt>Text type</dt><dd>{current.sourceKind.replaceAll("_", " ")}</dd></div>
+            {Object.entries(current.location).map(([key, value]) => <div key={key}><dt>{key.replace(/([a-z])([A-Z])/g, "$1 $2")}</dt><dd>{Array.isArray(value) ? value.join(", ") : value === null ? "Not stated" : String(value)}</dd></div>)}
+          </dl>
+        </details>
+      </article> : <p className="sources-reader-empty" role="status">{query ? "No matching passages. Try another phrase." : "No inspectable passages are retained."}</p>}
+    </div>
+  </div>;
 }
 
 function PrivateSourceSearch({ onSelect }: { onSelect: (id: string) => void }) {

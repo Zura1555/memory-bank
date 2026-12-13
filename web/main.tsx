@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { Dialog } from "@base-ui/react/dialog";
 import { Select } from "@base-ui/react/select";
 import { Button } from "@base-ui/react/button";
 import { Field } from "@base-ui/react/field";
@@ -51,7 +52,7 @@ import { refinedRequest } from "../src/ui/request-thread";
 import { PrivateUploadsProvider, RequestAttachments, usePrivateUploads } from "./uploads";
 import { SourceLibrary } from "./source-library";
 import { useSourceLookup } from "./source-lookup";
-import { locationEntries } from "../src/ui/source-labels";
+import { QuotedText, isStructuralPassage, loadPassage, usePassage } from "./passage-text";
 import type { SourceIndexStatus } from "../src/shared/uploads";
 import "./styles.css";
 
@@ -78,17 +79,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 async function admissionFailure(response: Response, subject: string): Promise<string> {
   const body: unknown = await response.json().catch(() => null);
   const reasons: Record<string, string> = {
-    ADMISSION_NOT_ENABLED: "Paid admission is disabled.",
-    AUTHORIZED_CREDIT_EXHAUSTED: "Authorized credit is exhausted.",
-    WORKFLOW_BUSY: "The service cannot admit another workflow yet.",
+    ADMISSION_NOT_ENABLED: "New checks are switched off on this server.",
+    AUTHORIZED_CREDIT_EXHAUSTED: "This server has used its checking budget.",
+    WORKFLOW_BUSY: "The service is busy with other checks.",
     UPLOAD_NOT_FOUND: "An attached file is missing, expired, or belongs to another browser. Review the selected files.",
     UPLOAD_TEXT_NOT_READY: "An attached file has no usable extracted text yet. Review its Sources status.",
     ATTACHED_REQUEST_TOO_LARGE: "The request and complete attached text exceed 16 KiB. Remove an attachment or shorten the request; nothing was truncated.",
   };
   const code = isRecord(body) && isRecord(body.error) && typeof body.error.code === "string" ? body.error.code : "";
   return Object.hasOwn(reasons, code)
-    ? `${subject} not admitted (HTTP ${response.status}). ${reasons[code]} No automatic retry was made.`
-    : `The service could not accept the ${subject.toLowerCase()} (HTTP ${response.status}). No admission was confirmed.`;
+    ? `We couldn't start this ${subject.toLowerCase()}. ${reasons[code]} Nothing was sent, and your text is kept. Try again later.`
+    : `We couldn't start this ${subject.toLowerCase()} (error ${response.status}). Nothing was sent, and your text is kept. Try again later.`;
+}
+
+async function briefFailure(response: Response): Promise<string> {
+  const body: unknown = await response.clone().json().catch(() => null);
+  const code = isRecord(body) && isRecord(body.error) && typeof body.error.code === "string" ? body.error.code : "";
+  if (code === "INVALID_SELECTION_COUNT") return "Choose at least one file for the brief, then check again.";
+  if (code === "UNAVAILABLE_OR_UNCHECKED_SELECTION") return "One chosen file can no longer be used in a brief. Go back to the answer and run the check again.";
+  if (code === "INVALID_SELECTION_PASSAGE" || code === "DUPLICATE_SELECTION") return "One chosen passage doesn't belong to this file version. Choose the passages again, then check again.";
+  if (response.status === 422) return "The brief couldn't be checked with these passages. Include the passages marked “Cited in answer”, then check again.";
+  return admissionFailure(response, "Brief");
 }
 
 function isText(value: unknown): value is string {
@@ -445,7 +456,7 @@ const labels: Record<string, string> = {
   failed: "Failed",
   reconciliation_required: "Needs reconciliation",
   useful: "Useful lead",
-  conditional: "Conditional lead",
+  conditional: "Usable with changes",
   partial: "Partial outcome",
   available: "Available evidence",
   partial_evidence: "Partial evidence",
@@ -514,6 +525,139 @@ function StringList({ title, items }: { title: string; items: string[] }) {
   );
 }
 
+function PassageCitations({ refs, sources, onOpen, selected }: {
+  refs: SourceRef[]; sources: SourceCatalogEntry[]; onOpen: InspectPassage; selected?: SourceRef | null;
+}) {
+  const unique = new Map(refs.map((ref) => [sourceRefKey(ref), ref]));
+  if (!unique.size) return null;
+  return <ul className="passage-citations" aria-label="Source passages">{[...unique].map(([key, ref], index) => {
+    const source = sourceFor(ref, sources);
+    const position = source?.passages.findIndex((passage) => passage.passageId === ref.passageId) ?? -1;
+    return <li key={key}><Button className="passage-citation" type="button" onClick={() => onOpen(ref)}
+      aria-pressed={selected === undefined ? undefined : Boolean(selected && sourceRefKey(selected) === key)}>
+      <span aria-hidden="true">↗</span> <span>Read {source?.title ?? label(ref.artifactId)} · {position >= 0 ? `passage ${position + 1}` : `excerpt ${index + 1}`}</span>
+    </Button></li>;
+  })}</ul>;
+}
+
+function sourceFor(ref: Pick<SourceRef, "caseId" | "artifactId" | "versionId">, sources: SourceCatalogEntry[]) {
+  return sources.find((item) => item.caseId === ref.caseId && item.artifactId === ref.artifactId && item.versionId === ref.versionId);
+}
+
+// A check claim shown in the user's words: the requirement it covers and the check without the generated boilerplate.
+function checkView(claim: Claim, review: ArtifactReview | undefined) {
+  const requirements = review?.decision.obligations.filter((obligation) => obligation.checkClaimIds.includes(claim.claimId)).map((obligation) => obligation.requirement) ?? [];
+  const suffix = ` Verify the exact requirement below for this check's responsibility before use. Current request: ${claim.requestQuotes[0]}`;
+  const text = requirements.length && claim.requestQuotes.length === 1 && claim.text.endsWith(suffix) ? claim.text.slice(0, -suffix.length) : claim.text;
+  return { requirements, text };
+}
+
+function adaptationsFor(review: ArtifactReview | undefined, claims: ClaimMap) {
+  const adaptationClaims = review?.decision.obligations.flatMap((obligation) => claimsFor(obligation.adaptationClaimIds, claims)) ?? [];
+  return review?.decision.adaptations.filter((item) => adaptationClaims.some((claim) => claim.kind === "recommendation"
+    && claim.text === `Proposed adaptation: ${item.text}${item.requestQuotes.map((quote) => ` Current request: ${quote}`).join("")}`)) ?? [];
+}
+
+// The cited text under a check, so a reader can judge whether it supports the check.
+function CitedExcerpt({ refs }: { refs: SourceRef[] }) {
+  const passage = usePassage(refs[0] ?? null);
+  if (!passage) return null;
+  return <blockquote className="check-excerpt"><QuotedText text={passage.excerpt.length > 220 ? `${passage.excerpt.slice(0, passage.excerpt.lastIndexOf(" ", 218)).replace(/[,;:]$/, "")}…` : passage.excerpt} /></blockquote>;
+}
+
+function CheckList({ checks, review, sources, inspect }: { checks: Claim[]; review: ArtifactReview | undefined; sources: SourceCatalogEntry[]; inspect: InspectPassage }) {
+  return <ol className="check-list">{checks.map((claim) => {
+    const { requirements, text } = checkView(claim, review);
+    return <li key={claim.claimId}>
+      {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}
+      <p>{text}</p>
+      <CitedExcerpt refs={claim.sourceRefs} />
+      <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
+    </li>;
+  })}</ol>;
+}
+
+type BriefAction = { make: () => void; change: () => void; summary: string; busy: boolean; ready: boolean; error: string | null };
+
+function BriefError({ message }: { message: string | null }) {
+  const element = useRef<HTMLParagraphElement>(null);
+  useEffect(() => { if (message) element.current?.focus(); }, [message]);
+  if (!message) return null;
+  return <p ref={element} className="notice notice-error brief-error" role="alert" tabIndex={-1}>{message}</p>;
+}
+
+function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps }: {
+  assessment: AssessmentResult; conclusion: AssessmentConclusion; leads: Lead[];
+  startingPoint?: { caseId: string; item: ArtifactAssessment };
+  claims: ClaimMap; sources: SourceCatalogEntry[]; caseTitles: Map<string, string>; inspect: InspectPassage;
+  brief?: BriefAction; onRefine: () => void; gaps: string[];
+}) {
+  const lead = leads[0];
+  const review = startingPoint && assessment.artifactReviews.find((item) =>
+    item.caseId === startingPoint.caseId && item.artifactId === startingPoint.item.artifactId);
+  const source = startingPoint && sources.find((item) => item.caseId === startingPoint.caseId && item.artifactId === startingPoint.item.artifactId
+    && review?.decision.historicalEvidence.some((ref) => ref.versionId === item.versionId));
+  const adaptations = adaptationsFor(review, claims);
+
+  const complete = conclusion === "no_useful_precedent";
+  const outcome = conclusion !== "precedent_found" && <section className={`conclusion-panel conclusion-${conclusion}`} aria-label="Checked answer outcome">
+    <div role="status"><p className="eyebrow">{complete ? "Review complete" : "Evidence incomplete"}</p>
+      <h3>{complete ? "No useful past work found" : "A reliable answer needs more evidence"}</h3>
+      <p>{assessmentConclusions[conclusion]}</p>
+      <p>{complete ? "Start from the current requirements, or narrow the request and check again." : "Add the missing source or clarify the requirement, then check again."}</p>
+    </div>
+    {!complete && gaps.length > 0 && <div className="outcome-gaps"><h4>What’s missing</h4><ul>{gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul></div>}
+    <div className="action-row outcome-actions">
+      {complete
+        ? <Button className="primary-button" type="button" onClick={onRefine}>Refine request</Button>
+        : <><a className="primary-button" href="/?sources&add">Add missing source</a><Button className="secondary-button" type="button" onClick={onRefine}>Clarify request</Button></>}
+    </div>
+  </section>;
+  if (!lead) return outcome || null;
+
+  return <>{outcome}<section className="checked-answer" aria-label="Recommendation and evidence">
+    <header className="answer-verdict">
+      <div className="answer-kicker"><p className="eyebrow">{outcome ? "Checked lead" : "Recommended starting point"}</p><Badge tone={lead.state}>{leadStateLabel(lead.state)}</Badge></div>
+      <h3>{source && startingPoint?.item.disposition ? `${label(startingPoint.item.disposition)}: ${source.title}` : caseTitles.get(lead.caseId) ?? label(lead.caseId)}</h3>
+      <p className="answer-case">{source ? `${source.caseTitle} · Fictional case` : "Fictional case"}</p>
+      {adaptations.map((item, index) => <p key={index}>{item.text}</p>)}
+    </header>
+    <div className="answer-reading-grid" data-has-checks={assessment.nextActions.length > 0 || undefined}>
+      <section className="answer-evidence" aria-labelledby="lead-title">
+        <h4 id="lead-title">Why it fits</h4>
+        <ul className="answer-leads">{leads.slice(0, 3).map((item, index) => <li key={item.caseId}>
+          {index > 0 && <div className="answer-kicker"><strong>{caseTitles.get(item.caseId) ?? label(item.caseId)}</strong><Badge tone={item.state}>{leadStateLabel(item.state)}</Badge></div>}
+          {claimsFor(item.reasonClaimIds, claims).map((claim) => <div className="answer-reason" key={claim.claimId}>
+            {claim.kind === "source_fact" ? <blockquote><QuotedText text={claim.text} /></blockquote> : <p>{claim.text}</p>}
+            <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
+          </div>)}
+        </li>)}</ul>
+      </section>
+      {assessment.nextActions.length > 0 && <section className="answer-checks" aria-labelledby="next-actions-title">
+        <h4 id="next-actions-title">Verify before reuse</h4>
+        <ol>{assessment.nextActions.map((action) => {
+          const claim = claims.get(action.claimId)!;
+          const { requirements, text } = checkView(claim, assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId));
+          return <li key={action.claimId}>
+            {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}
+            <p>{text}</p>
+            <CitedExcerpt refs={claim.sourceRefs} />
+            <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
+          </li>;
+        })}</ol>
+      </section>}
+    </div>
+    {brief && <footer className="answer-next">
+      <div className="answer-next-copy">
+        <p>The brief lists these checks and the change to make, ready to export.</p>
+        <p className="answer-next-selection">{brief.summary} · <Button className="text-button" type="button" onClick={brief.change}>Change</Button></p>
+      </div>
+      <Button className="primary-button" type="button" onClick={brief.make} disabled={!brief.ready || brief.busy}>{brief.busy ? "Starting brief…" : "Make brief"} <span aria-hidden="true">→</span></Button>
+      <BriefError message={brief.error} />
+    </footer>}
+  </section></>;
+}
+
 function SourceLinks({ refs, inspect, compact = false, previews = false }: { refs: SourceRef[]; inspect: InspectPassage; compact?: boolean; previews?: boolean }) {
   const lookup = useSourceLookup();
   if (refs.length === 0) return <p className="muted">No source references are available.</p>;
@@ -548,19 +692,27 @@ function PassageCard({ sourceRef, inspect }: { sourceRef: SourceRef; inspect: In
   </Collapsible.Root>;
 }
 
-function ClaimCard({ claim, inspect, assessmentGoalQuotes }: { claim: Claim; inspect: InspectPassage; assessmentGoalQuotes?: string[] }) {
+function ClaimCard({ claim, inspect, sources, assessmentGoalQuotes }: { claim: Claim; inspect: InspectPassage; sources?: SourceCatalogEntry[]; assessmentGoalQuotes?: string[] }) {
+  if (sources) return (
+    <article className={`claim-line claim-line-${claim.kind}`}>
+      <Badge tone={claim.kind}>{label(claim.kind)}</Badge>
+      {assessmentGoalQuotes?.length ? <StringList title="Checked assessment answer for" items={assessmentGoalQuotes} /> : null}
+      {claim.kind === "source_fact" ? <blockquote><QuotedText text={claim.text} /></blockquote> : <p>{claim.text}</p>}
+      <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
+    </article>
+  );
   return (
     <article className="claim-card">
       <div className="card-heading"><Badge tone={claim.kind}>{label(claim.kind)}</Badge></div>
       {assessmentGoalQuotes?.length ? <StringList title="Checked assessment answer for" items={assessmentGoalQuotes} /> : null}
       <p>{claim.text}</p>
-      {claim.requestQuotes.length > 0 && <StringList title="Client request excerpts" items={claim.requestQuotes} />}
+      <StringList title="Client request excerpts" items={claim.requestQuotes} />
       <SourceLinks refs={claim.sourceRefs} inspect={inspect} />
     </article>
   );
 }
 
-function ClaimGroup({ title, ids, claims, inspect }: { title: string; ids: string[]; claims: ClaimMap; inspect: InspectPassage }) {
+function ClaimGroup({ title, ids, claims, inspect, sources }: { title: string; ids: string[]; claims: ClaimMap; inspect: InspectPassage; sources?: SourceCatalogEntry[] }) {
   if (ids.length === 0) return null;
   const supported = claimsFor(ids, claims);
   return (
@@ -568,7 +720,7 @@ function ClaimGroup({ title, ids, claims, inspect }: { title: string; ids: strin
       <h4>{title}</h4>
       {supported.length === 0
         ? <p className="muted small">No checked claim text is available for this section.</p>
-        : <div className="claim-list">{supported.map((claim) => <ClaimCard key={claim.claimId} claim={claim} inspect={inspect} />)}</div>}
+        : <div className="claim-list">{supported.map((claim) => <ClaimCard key={claim.claimId} claim={claim} inspect={inspect} sources={sources} />)}</div>}
     </section>
   );
 }
@@ -582,48 +734,9 @@ const sentenceSegmenter = typeof Intl.Segmenter === "function"
   ? new Intl.Segmenter(undefined, { granularity: "sentence" })
   : null;
 
-function verifySentences(text: string): string[] {
-  if (!sentenceSegmenter) return [text];
-  const parts = Array.from(sentenceSegmenter.segment(text), (part) => part.segment.trim()).filter((part) => part.length > 0);
-  return parts.length > 1 ? parts : [text];
-}
 
-function VerifyCheck() {
-  return <svg className="verify-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>;
-}
 
-function SourceChips({ refs, inspect }: { refs: SourceRef[]; inspect: InspectPassage }) {
-  const lookup = useSourceLookup();
-  if (refs.length === 0) return null;
-  const uniqueRefs = Array.from(new Map(refs.map((ref) => [`${ref.versionId} ${ref.passageId}`, ref])).values());
-  const versions = Array.from(new Set(uniqueRefs.map((ref) => ref.versionId)));
-  return <div className="verify-sources" aria-label="Checked source records">
-    <span className="verify-request-label">Evidence</span>
-    {uniqueRefs.map((ref) => <button key={`${ref.versionId}-${ref.passageId}`} className="verify-chip" type="button" title={lookup.refLabel(ref)} onClick={() => inspect(ref)}>{lookup.passageLabel(ref)}</button>)}
-    {versions.map((versionId) => <a key={versionId} className="verify-original" href={`/api/evidence/originals/${encodeURIComponent(versionId)}`} title={`Download ${versionId}`}>Original · {versionId}</a>)}
-  </div>;
-}
 
-function VerifyItem({ claim, inspect }: { claim: Claim; inspect: InspectPassage }) {
-  const requestQuotes = claim.requestQuotes.filter((quote) => !claim.text.includes(quote));
-  const [lead, ...rest] = verifySentences(claim.text);
-  const detail = <>
-    {rest.length > 0 && <ul className="verify-sentences">{rest.map((sentence, index) => <li key={index}><VerifyCheck /><span>{sentence}</span></li>)}</ul>}
-    {requestQuotes.length > 0 && <div className="verify-request">
-      <span className="verify-request-label">Client request excerpt{requestQuotes.length > 1 ? "s" : ""}</span>
-      {requestQuotes.map((quote) => <q className="verify-quote" key={quote}>{quote}</q>)}
-    </div>}
-    <SourceChips refs={claim.sourceRefs} inspect={inspect} />
-  </>;
-  const collapsible = rest.length > 0 || requestQuotes.length > 0 || claim.sourceRefs.length > 0;
-  return <li className="verify-item">
-    {!collapsible ? <p className="verify-lead"><VerifyCheck /><span>{claim.text}</span></p>
-      : <details className="verify-detail">
-        <summary><VerifyCheck /><span className="verify-lead-text">{lead}</span><svg className="verify-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
-        <div className="verify-detail-body">{detail}</div>
-      </details>}
-  </li>;
-}
 
 function LeadCard({ lead, contrast = false, claims, inspect }: { lead: Lead; contrast?: boolean; claims: ClaimMap; inspect: InspectPassage }) {
   const lookup = useSourceLookup();
@@ -697,64 +810,29 @@ function AssessmentLineage({ previous, current, inspect }: { previous: PreviousA
   </section>;
 }
 
-function CuratedCard({ record, inspect }: { record: KnowledgeCard; inspect: InspectPassage }) {
-  const lookup = useSourceLookup();
-  return <article className="claim-card" id={record.recordId}>
-    <div className="card-heading">
-      <h3>{record.kind === "decision" ? "Decision" : "Lesson"}: {record.recordId}</h3>
-      <Badge tone={record.basis}>{record.basis === "source_fact" ? "Recorded source facts" : "Curator interpretation"}</Badge>
-    </div>
-    <p className="record-id" title={record.caseId}>Fictional case {lookup.caseTitle(record.caseId)} · Human reviewed by {record.reviewer} on {record.reviewedAt}</p>
-    {record.supersededById && <p className="notice notice-warning"><strong>Historical — superseded; not current advice.</strong>{" "}
-      <a href={`?knowledge=${encodeURIComponent(record.supersededById)}`}>Inspect correction: {record.supersededById}</a></p>}
-    {record.supersedesId && <p>Corrects <a href={`?knowledge=${encodeURIComponent(record.supersedesId)}`}>{record.supersedesId}</a>; the earlier record remains inspectable.</p>}
-    {record.kind === "decision" ? <>
-      <h4>Context</h4><p>{record.context}</p>
-      <h4>Recorded choice</h4><p>{record.choice}</p>
-      <h4>Recorded rationale</h4><p>{record.recordedRationale ?? "Not recorded."}</p>
-      <h4>Recorded rejected alternatives</h4>
-      {record.recordedRejectedAlternatives ? <ul>{record.recordedRejectedAlternatives.map((item) => <li key={item}>{item}</li>)}</ul> : <p>Not recorded.</p>}
-    </> : <>
-      <h4>Observation</h4><p>{record.observation}</p>
-      <h4>Recommended future action — requires a checked application</h4><p>{record.recommendedFutureAction}</p>
-      <h4>Outcome and limitations</h4><p>{record.outcomeLimitations}</p>
-    </>}
-    <h4>Applicability</h4><p>{record.applicability}</p>
-    <p className="field-hint">Historical evidence is not approval for a new request. Applying this record requires a checked recommendation against relevant passages and the client's constraints.</p>
-    <SourceLinks refs={record.evidence} inspect={inspect} previews />
-    <a href={`?knowledge=${encodeURIComponent(record.recordId)}`}>Permanent record link</a>
-  </article>;
-}
-
-function KnowledgeEntry({ record }: { record: KnowledgeCard }) {
-  const [open, setOpen] = useState(false);
+function KnowledgeEntry({ record, catalog, openOnLoad = false }: { record: KnowledgeCard; catalog: SourceCatalogEntry[]; openOnLoad?: boolean }) {
+  const [open, setOpen] = useState(openOnLoad);
   const [selectedSource, setSelectedSource] = useState<SourceRef | null>(null);
   const decision = record.kind === "decision";
-  const title = decision ? record.choice : record.observation;
-  const summary = decision ? record.context : record.recommendedFutureAction;
-  const sources = Array.from(new Map(record.evidence.map((ref) => [
-    `${ref.versionId}\u0000${ref.passageId}`, ref,
-  ])).values());
-  const selectedSourceKey = selectedSource && `${selectedSource.versionId}\u0000${selectedSource.passageId}`;
-  const sourceKey = (source: SourceRef) => `${source.versionId}\u0000${source.passageId}`;
+  const caseTitle = catalog.find((source) => source.caseId === record.caseId)?.caseTitle ?? label(record.caseId);
+  const title = `${caseTitle}: ${decision ? (record.supersededById ? "earlier decision" : "decision") : "lesson"}`;
+  const summary = decision ? record.choice : record.observation;
   const reviewedDate = new Date(`${record.reviewedAt}T00:00:00`).toLocaleDateString(undefined, {
     year: "numeric", month: "short", day: "numeric",
   });
-  return <article className="knowledge-entry">
+  return <article className="knowledge-entry" data-superseded={Boolean(record.supersededById) || undefined}>
     <div className="knowledge-entry-meta">
-      <span className={`knowledge-kind knowledge-kind-${record.kind}`}>{decision ? "Decision" : "Lesson"}</span>
+      <span className={`knowledge-kind knowledge-kind-${record.supersededById ? "superseded" : record.kind}`}>{record.supersededById ? "Superseded" : decision ? "Current decision" : "Lesson"}</span>
       <time dateTime={record.reviewedAt}>Reviewed {reviewedDate}</time>
-      <span className="knowledge-entry-basis">{record.basis === "source_fact" ? "From the source" : "Reviewed takeaway"}</span>
+      <span className="knowledge-entry-basis">{record.basis === "source_fact" ? "Recorded in the source" : "Reviewer’s lesson"}</span>
     </div>
-    <h3>{title}</h3>
+    <h2>{title}</h2>
     <p className="knowledge-entry-summary">{summary}</p>
-    {record.supersededById && <div className="knowledge-update">
-      <div><strong>This entry has been updated.</strong><span>Keep it for history; use the newer entry for current guidance.</span></div>
-      <a href={`?knowledge=${encodeURIComponent(record.supersededById)}`}>See updated entry</a>
-    </div>}
-    {record.supersedesId && <p className="knowledge-revision">This entry replaces an earlier decision.</p>}
+    <div className="knowledge-entry-actions">
+    {record.supersededById && <a className="primary-button" href={`?knowledge=${encodeURIComponent(record.supersededById)}`}>See current decision <span aria-hidden="true">→</span></a>}
+    {record.supersedesId && <p className="knowledge-revision">Replaces an earlier decision.</p>}
     <WorkflowDrawer open={open} onOpenChange={setOpen}
-      trigger={<Button type="button" className="secondary-button knowledge-entry-trigger">Read the full entry</Button>}
+      trigger={<Button type="button" className="text-button knowledge-entry-trigger">{record.supersededById ? "Read historical entry" : "Read entry and evidence"} <span aria-hidden="true">→</span></Button>}
       title={decision ? "Decision details" : "Lesson details"}
       description={`Reviewed ${reviewedDate}. Past experience is a starting point, not a decision for a new request.`}>
       <div className="knowledge-detail">
@@ -768,37 +846,37 @@ function KnowledgeEntry({ record }: { record: KnowledgeCard }) {
         <section><h3>Where this applies</h3><p>{record.applicability}</p>
           <p className="knowledge-caution">Check the source and the needs of the current request before applying this experience.</p>
         </section>
-        {record.supersededById && <p className="knowledge-update"><span>This entry has a newer version.</span>
-          <a href={`?knowledge=${encodeURIComponent(record.supersededById)}`}>See updated entry</a></p>}
+        {record.supersededById && <p className="knowledge-update"><span>Superseded. This entry is kept for history.</span>
+          <a href={`?knowledge=${encodeURIComponent(record.supersededById)}`}>See current decision</a></p>}
         {record.supersedesId && <p className="knowledge-revision">This entry replaces an earlier decision. <a href={`?knowledge=${encodeURIComponent(record.supersedesId)}`}>Read the earlier entry</a></p>}
-        <section><h3>Source notes</h3><div className="knowledge-sources">{sources.map((source, index) =>
-          <button className="secondary-button" key={sourceKey(source)} type="button"
-            aria-label={`Read source note ${index + 1}`} aria-pressed={selectedSourceKey === sourceKey(source)}
-            onClick={() => setSelectedSource(source)}>
-            <span>Source note {index + 1}</span><span aria-hidden="true">Read excerpt →</span>
-          </button>)}</div>
+        <section><h3>Supporting passages</h3>
+          <PassageCitations refs={record.evidence} sources={catalog} onOpen={setSelectedSource} selected={selectedSource} />
           {selectedSource && <div className="knowledge-source-excerpt">
             <h4>Source excerpt</h4>
-            <EvidencePassage key={sourceKey(selectedSource)} sourceRef={selectedSource} plainLanguage />
+            <EvidencePassage key={sourceRefKey(selectedSource)} sourceRef={selectedSource} />
           </div>}
         </section>
         <a href={`?knowledge=${encodeURIComponent(record.recordId)}`}>Open this entry on its own</a>
       </div>
     </WorkflowDrawer>
+    </div>
   </article>;
 }
 
-type CuratedKnowledgeProps = { caseId: string; inspect: InspectPassage; recordId?: never }
-  | { caseId?: undefined; inspect?: never; recordId?: string };
-
-function CuratedKnowledge({ caseId, recordId, inspect }: CuratedKnowledgeProps) {
+function CuratedKnowledge({ recordId }: { recordId?: string }) {
   const [records, setRecords] = useState<KnowledgeCard[] | null>(null);
+  const [catalog, setCatalog] = useState<SourceCatalogEntry[]>([]);
   const [error, setError] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     setRecords(null);
     setError(false);
-    const path = recordId ? `/api/knowledge/${encodeURIComponent(recordId)}` : `/api/knowledge${caseId ? `?caseId=${encodeURIComponent(caseId)}` : ""}`;
+    const path = recordId ? `/api/knowledge/${encodeURIComponent(recordId)}` : "/api/knowledge";
+    void fetch("/api/sources", { signal: controller.signal }).then(async (response) => {
+      if (!response.ok) return;
+      const body: unknown = await response.json();
+      if (!controller.signal.aborted && isRecord(body) && Array.isArray(body.sources) && body.sources.every(isSourceCatalogEntry)) setCatalog(body.sources);
+    }).catch(() => {});
     void (async () => {
       try {
         const response = await fetch(path, { signal: controller.signal });
@@ -812,39 +890,28 @@ function CuratedKnowledge({ caseId, recordId, inspect }: CuratedKnowledgeProps) 
       }
     })();
     return () => controller.abort();
-  }, [caseId, recordId]);
-  if (error) return <p className="notice notice-error" role="alert">We couldn’t load these entries. Please try again.</p>;
+  }, [recordId]);
+  if (error) return <p className="notice notice-error" role="alert">We couldn’t load these entries. Reload the page to try again.</p>;
   if (records === null) return <div className="knowledge-loading" role="status"><span className="knowledge-loading-indicator" aria-hidden="true" /><span>Gathering past decisions and lessons…</span></div>;
-  if (caseId) {
-    if (records.length === 0) return null;
-    return <section className="content-section" aria-label="Reviewed decisions and lessons">
-      <h3>Past decisions and lessons</h3>
-      <div className="claim-list">{records.map((record) => <CuratedCard key={record.recordId} record={record} inspect={inspect} />)}</div>
-    </section>;
-  }
   if (records.length === 0) return <p className="knowledge-empty">No entries to explore yet.</p>;
-  const corrections = records.filter((record) => record.supersededById || record.supersedesId);
+  if (recordId) return <div className="knowledge-entry-list"><KnowledgeEntry key={records[0].recordId} record={records[0]} catalog={catalog} openOnLoad={!records[0].supersededById} /></div>;
+  const ordered = [...records].sort((a, b) => Number(Boolean(a.supersededById)) - Number(Boolean(b.supersededById)));
+  const corrections = ordered.filter((record) => record.supersededById || record.supersedesId);
   const groups = [
-    { value: "all", label: "All entries", entries: records },
-    { value: "decisions", label: "Decisions", entries: records.filter((record) => record.kind === "decision") },
-    { value: "lessons", label: "Lessons", entries: records.filter((record) => record.kind === "lesson") },
+    { value: "all", label: "All entries", entries: ordered },
+    { value: "decisions", label: "Decisions", entries: ordered.filter((record) => record.kind === "decision") },
+    { value: "lessons", label: "Lessons", entries: ordered.filter((record) => record.kind === "lesson") },
     { value: "corrections", label: "Corrections", entries: corrections },
   ];
   return <section className="knowledge-library" aria-label="Reviewed decisions and lessons">
-    <div className="knowledge-library-heading"><div><h2>Past decisions and lessons</h2>
-      <p>What happened, what changed, and what to keep in mind next time.</p></div>
-      <span>{records.length} {records.length === 1 ? "entry" : "entries"}</span>
-    </div>
     <Tabs.Root defaultValue="all" className="knowledge-tabs-root">
       <Tabs.List className="workflow-tabs knowledge-tabs" aria-label="Filter past experience">
-        {groups.map((group) => <Tabs.Tab value={group.value} key={group.value}>
-          {group.label}<span className="knowledge-tab-count">{group.entries.length}</span>
-        </Tabs.Tab>)}
+        {groups.map((group) => <Tabs.Tab value={group.value} key={group.value}>{group.label}</Tabs.Tab>)}
       </Tabs.List>
       {groups.map((group) => <Tabs.Panel value={group.value} key={group.value} className="knowledge-tab-panel">
         {group.entries.length === 0 ? <p className="knowledge-empty">Nothing in this group yet.</p> :
           <div className="knowledge-entry-list">{group.entries.map((record) =>
-            <KnowledgeEntry key={record.recordId} record={record} />)}</div>}
+            <KnowledgeEntry key={record.recordId} record={record} catalog={catalog} />)}</div>}
       </Tabs.Panel>)}
     </Tabs.Root>
   </section>;
@@ -852,11 +919,10 @@ function CuratedKnowledge({ caseId, recordId, inspect }: CuratedKnowledgeProps) 
 
 function KnowledgePage({ recordId }: { recordId?: string }) {
   return <section className="workflow knowledge-page" aria-labelledby="knowledge-title">
-    <div className="intro"><p className="eyebrow">Past experience</p><h1 id="knowledge-title">Knowledge from past work</h1>
-      <span className="title-accent-bar" aria-hidden="true" />
-      <p>Reviewed decisions and lessons to help teams learn from previous work.</p></div>
-    {recordId && <a href="/?knowledge" className="back-link">← Back to all knowledge</a>}
-    <div className="screen"><CuratedKnowledge recordId={recordId} /></div>
+    {recordId && <a href="/?knowledge" className="back-link">← All decisions and lessons</a>}
+    <div className="intro-toolbar"><div className="intro"><h1 id="knowledge-title">{recordId ? "Memory entry" : "Decisions and lessons"}</h1>
+      {!recordId && <p>Read reviewed notes from fictional past work. Open an entry to see where it applies and the sources behind it.</p>}</div></div>
+    <CuratedKnowledge recordId={recordId} />
   </section>;
 }
 
@@ -966,9 +1032,19 @@ function SourcesPage() {
     setSemanticError(null);
     setSemanticLoading(false);
   };
+  const [semanticOpen, setSemanticOpen] = useState(false);
+  const searchByMeaning = (text: string) => {
+    setSemanticQuery(text);
+    setSemanticOpen(true);
+    void runSemanticSearch(text);
+    requestAnimationFrame(() => document.getElementById("semantic-search-title")?.scrollIntoView({ block: "start" }));
+  };
   const submitSemanticSearch = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const searchQuery = semanticQuery.trim();
+    await runSemanticSearch(semanticQuery);
+  };
+  const runSemanticSearch = async (text: string) => {
+    const searchQuery = text.trim();
     if (!searchQuery) return;
     semanticSearchController.current?.abort();
     const controller = new AbortController();
@@ -1013,8 +1089,8 @@ function SourcesPage() {
     }
   };
   return <EvidenceWorkspace sourceRef={passageRef} onInspect={setPassageRef}><section className="workflow sources-page" aria-labelledby="sources-title">
-    <SourceLibrary sources={sources ?? []} indexStatus={indexStatus} inspect={setPassageRef} loading={sources === null && !error} error={error} />
-    {sources !== null && !error && <details className="sources-search-disclosure">
+    <SourceLibrary sources={sources ?? []} indexStatus={indexStatus} loading={sources === null && !error} error={error} onSearchMeaning={searchByMeaning} />
+    {sources !== null && !error && <details className="sources-search-disclosure" open={semanticOpen} onToggle={(event) => setSemanticOpen(event.currentTarget.open)}>
       <summary>Search public corpus passages by meaning</summary>
         <form className="screen source-semantic-search" role="search" aria-labelledby="semantic-search-title" aria-busy={semanticLoading} onSubmit={submitSemanticSearch}>
           <div>
@@ -1060,26 +1136,46 @@ function SourcesPage() {
   </section></EvidenceWorkspace>;
 }
 
-function CaseCard({ item, claims, inspect }: { item: CaseAssessment; claims: ClaimMap; inspect: InspectPassage }) {
-  const lookup = useSourceLookup();
-  const outcomeHasSupport = claimsFor(item.outcomeClaimIds, claims).length > 0;
-  return (
-    <article className="case-card">
-      <div className="card-heading">
-        <div className="avatar-title-row">
-          <AvatarCircle name={item.caseId} />
-          <span className="record-id" title={item.caseId}>Case {lookup.caseTitle(item.caseId)}</span>
-        </div>
-        <div className="badge-row">
-          <Badge tone={item.availability}>{label(item.availability === "partial" ? "partial_evidence" : item.availability)}</Badge>
-          <Badge tone={outcomeHasSupport ? item.outcome : "unknown"}>{outcomeHasSupport ? label(item.outcome) : "Outcome not established"}</Badge>
-        </div>
-      </div>
-      <ClaimGroup title="Checked case claims" ids={item.claimIds} claims={claims} inspect={inspect} />
-      <ClaimGroup title="Evidence for observed outcome" ids={item.outcomeClaimIds} claims={claims} inspect={inspect} />
-      <CuratedKnowledge caseId={item.caseId} inspect={inspect} />
-    </article>
-  );
+// Fictional-source banners and per-file exclusion notices repeat for every file; they are not support for the answer.
+function isRoutineClaim(claim: Claim): boolean {
+  return /^FICTIONAL SOURCE\b/.test(claim.text) || claim.text.startsWith("This artifact is excluded");
+}
+
+// Drop the request echo the generator appends to recommendations.
+function plainClaimText(claim: Claim): string {
+  return claim.requestQuotes.reduce((text, quote) => text.replace(` Current request: ${quote}`, ""), claim.text)
+    .replace(/ Verify the exact requirement below for this check's responsibility before use\.$/, "");
+}
+
+function CoverageTable({ assessment, claims, caseTitles, sources, inspect }: {
+  assessment: AssessmentResult; claims: ClaimMap; caseTitles: Map<string, string>; sources: SourceCatalogEntry[]; inspect: InspectPassage;
+}) {
+  const used = new Set(assessment.leads.map((lead) => lead.caseId));
+  const contrasts = new Set(assessment.contrasts.map((lead) => lead.caseId));
+  return <div className="coverage-scroll" role="region" aria-label="Evidence coverage" tabIndex={0}>
+    <table className="coverage-table">
+      <caption className="field-hint">Every past case the check read, and whether the answer used it.</caption>
+      <thead><tr><th scope="col">Case</th><th scope="col">Evidence</th><th scope="col">Used?</th><th scope="col">Why not</th></tr></thead>
+      <tbody>{assessment.cases.map((item) => {
+        const reviews = assessment.artifactReviews.filter((review) => review.caseId === item.caseId);
+        const isUsed = used.has(item.caseId);
+        const reason = isUsed ? "—" : contrasts.has(item.caseId) ? "Shown as a contrast, not a match"
+          : item.availability !== "available" ? "Files missing or unreadable"
+          : reviews.length && reviews.every((review) => review.role === "context_only" || review.role === "not_relevant") ? "Different kind of work"
+          : "No file passed the checks";
+        const detail = claimsFor([...item.claimIds, ...item.outcomeClaimIds], claims).filter((claim) => !isRoutineClaim(claim));
+        return <tr key={item.caseId} data-used={isUsed || undefined}>
+          <th scope="row">{caseTitles.get(item.caseId) ?? label(item.caseId)}
+            {detail.length > 0 && <details className="coverage-detail"><summary>{detail.length} claim{detail.length === 1 ? "" : "s"}</summary>
+              <div className="claim-list">{detail.map((claim) => <ClaimCard key={claim.claimId} claim={{ ...claim, text: plainClaimText(claim) }} inspect={inspect} sources={sources} />)}</div></details>}
+          </th>
+          <td><Badge tone={item.availability === "available" ? "available" : item.availability === "partial" ? "partial" : "unavailable"}>{item.availability === "available" ? "Complete" : item.availability === "partial" ? "Partial" : "Missing"}</Badge></td>
+          <td>{isUsed ? <Badge tone="useful">Used</Badge> : <span className="muted">No</span>}</td>
+          <td>{reason}</td>
+        </tr>;
+      })}</tbody>
+    </table>
+  </div>;
 }
 
 function WorkCard({
@@ -1092,6 +1188,8 @@ function WorkCard({
   draft,
   onChange,
   inspect,
+  sources,
+  caseTitle,
 }: {
   item: ArtifactAssessment;
   caseId: string;
@@ -1102,6 +1200,8 @@ function WorkCard({
   draft: WorkDraft;
   onChange: (next: WorkDraft) => void;
   inspect: InspectPassage;
+  sources: SourceCatalogEntry[];
+  caseTitle?: string;
 }) {
   const lookup = useSourceLookup();
   const reviewRole = review?.role;
@@ -1110,9 +1210,24 @@ function WorkCard({
   const refs = checkedArtifactRefs(caseId, availability, item, claims);
   const versions = Array.from(new Set(selectionRefs.map((ref) => ref.versionId)));
   const selectedVersion = versions.includes(draft.versionId) ? draft.versionId : (versions[0] ?? "");
+  const source = sourceFor({ caseId, artifactId: item.artifactId, versionId: selectedVersion }, sources);
+  const cited = new Set(refs.map((ref) => ref.passageId));
+  const position = (id: string) => source?.passages.findIndex((passage) => passage.passageId === id) ?? -1;
+  const [showAll, setShowAll] = useState(false);
+  const [structural, setStructural] = useState<Set<string>>(new Set());
+  const versionRefs = selectionRefs.filter((ref) => ref.versionId === selectedVersion);
+  useEffect(() => {
+    let active = true;
+    void Promise.all(versionRefs.map((ref) => loadPassage(ref))).then((items) => {
+      if (active) setStructural(new Set(items.flatMap((item) => item && isStructuralPassage(item.excerpt) ? [item.passageId] : [])));
+    });
+    return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedVersion, versionRefs.length]);
+  const hiddenCount = showAll ? 0 : versionRefs.filter((ref) => structural.has(ref.passageId) && !cited.has(ref.passageId) && !draft.passageIds.includes(ref.passageId)).length;
   const passageRefs = Array.from(new Map(
     selectionRefs.filter((ref) => ref.versionId === selectedVersion).map((ref) => [ref.passageId, ref]),
-  ).values());
+  ).values()).sort((a, b) => Number(cited.has(b.passageId)) - Number(cited.has(a.passageId)) || position(a.passageId) - position(b.passageId));
   const canSelect = review?.verdict === "supported" && review.decision.disposition === item.disposition && reviewRole === "starting_point" && item.disposition !== null && item.availability !== "unavailable" && (availability === "available" || availability === "partial") && hasSupportedWorkClaim && versions.length > 0;
   const blocked = item.availability === "unavailable" || availability === "failed" || availability === "unavailable";
   const secondaryCount = otherClaimIds.length + item.blockerClaimIds.length + item.verificationClaimIds.length;
@@ -1122,24 +1237,24 @@ function WorkCard({
         <div className="avatar-title-row">
           <AvatarCircle name={caseId} />
           <div>
-            <p className="eyebrow" title={caseId}>Case {lookup.caseTitle(caseId)}</p>
-            <h3 title={item.artifactId}>{lookup.artifactTitle({ caseId, artifactId: item.artifactId })}</h3>
+            <p className="eyebrow">{caseTitle ?? `Case ${caseId}`}</p>
+            <h3>{source?.title ?? `Artifact ${item.artifactId}`}</h3>
           </div>
         </div>
         <div className="badge-row">
-          <Badge tone={item.availability}>{`Artifact: ${label(item.availability)}`}</Badge>
+          {item.availability !== "available" && <Badge tone={item.availability}>{item.availability === "unavailable" ? "File missing" : "File partly readable"}</Badge>}
           {item.availability === "unavailable"
             ? <Badge tone="unavailable">Not assessed</Badge>
             : hasSupportedWorkClaim && item.disposition
               ? <Badge tone={item.disposition}>{label(item.disposition)}</Badge>
               : reviewRole === "context_only" || reviewRole === "not_relevant"
                 ? <Badge tone="neutral">{reviewRole === "context_only" ? "Context only" : "Not applicable"}</Badge>
-              : <Badge tone="unknown">Disposition withheld</Badge>}
+              : <Badge tone="unknown">No recommendation</Badge>}
         </div>
       </div>
-      <ClaimGroup title="Reviewed disposition recommendation" ids={item.dispositionClaimId ? [item.dispositionClaimId] : []} claims={claims} inspect={inspect} />
+      <ClaimGroup title="Recommendation" ids={item.dispositionClaimId ? [item.dispositionClaimId] : []} claims={claims} inspect={inspect} sources={source && sources} />
       {review && review.reasons.length > 0 && <section className="inline-blocker" aria-label="Decision rejection reasons">
-        <p><strong>Disposition withheld</strong> — relevance alone does not approve this proposal.</p>
+        <p><strong>No recommendation</strong>: being relevant is not enough to reuse this file.</p>
         {review.reasons.map((reason, index) => <div key={index}>
           <p>{label(reason.target)}: {reason.explanation}</p>
           {reason.requestQuotes.map((quote) => <blockquote key={quote}>{quote}</blockquote>)}
@@ -1148,10 +1263,10 @@ function WorkCard({
       </section>}
       {secondaryCount > 0 && (
         <details className="claims-disclosure">
-          <summary>Supporting work claims, blockers &amp; checks ({secondaryCount})</summary>
-          <ClaimGroup title="Checked work claims" ids={otherClaimIds} claims={claims} inspect={inspect} />
-          <ClaimGroup title="Blockers" ids={item.blockerClaimIds} claims={claims} inspect={inspect} />
-          <ClaimGroup title="Verification claims" ids={item.verificationClaimIds} claims={claims} inspect={inspect} />
+          <summary>Evidence and checks for this file ({secondaryCount})</summary>
+          <ClaimGroup title="Checked work claims" ids={otherClaimIds} claims={claims} inspect={inspect} sources={source && sources} />
+          <ClaimGroup title="Blockers" ids={item.blockerClaimIds} claims={claims} inspect={inspect} sources={source && sources} />
+          <ClaimGroup title="Verification claims" ids={item.verificationClaimIds} claims={claims} inspect={inspect} sources={source && sources} />
         </details>
       )}
       {item.exclusionReasons.length > 0 && (
@@ -1159,7 +1274,7 @@ function WorkCard({
           {item.exclusionReasons.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}
         </ul>
       )}
-      <SourceLinks refs={refs} inspect={inspect} previews />
+      {!source && <SourceLinks refs={refs} inspect={inspect} previews />}
       {blocked && <p className="inline-blocker">{item.availability === "unavailable" ? "No usable source version is available; this artifact was not assessed and cannot be selected." : `This case is ${label(availability).toLowerCase()}; this work cannot be selected.`}</p>}
       {!canSelect && !blocked && <p className="inline-blocker">{reviewRole !== "starting_point" || item.disposition === null ? "No checked starting-work decision is available; this artifact cannot be selected." : hasSupportedWorkClaim ? "No complete verified passage inventory is available for this checked starting-work decision." : "No supported work claim is available; this artifact cannot be selected."}</p>}
       <label className="select-work">
@@ -1202,27 +1317,19 @@ function WorkCard({
                 </Select.Root>
               </div>
             )}
-            {versions.length === 1 && <p className="muted small">Retained version: <span className="token-pill" title={selectedVersion}>[{lookup.entry(selectedVersion)?.title ?? selectedVersion}]</span></p>}
             <fieldset>
-              <legend>Which original passages apply? <span className="required-star" aria-hidden="true">*</span></legend>
-              {passageRefs.length === 0 ? <p className="muted">No passages are available for this retained version.</p> : passageRefs.map((ref) => (
-                <div className="passage-option" key={ref.passageId}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={draft.passageIds.includes(ref.passageId)}
-                      onChange={(event) => {
-                        const passageIds = event.currentTarget.checked
-                          ? [...new Set([...draft.passageIds, ref.passageId])]
-                          : draft.passageIds.filter((id) => id !== ref.passageId);
-                        onChange({ ...draft, versionId: selectedVersion, passageIds });
-                      }}
-                    />
-                    <span><span className="token-pill" title={ref.passageId}>[{lookup.passageLabel(ref)}]</span></span>
-                  </label>
-                  <button className="text-button" type="button" onClick={() => inspect(ref)}>Inspect</button>
-                </div>
-              ))}
+              <legend>Which passages should the brief rely on? <span className="required-star" aria-hidden="true">*</span></legend>
+              <p className="field-hint">{cited.size > 0 ? "Passages cited in the checked answer are listed first. " : ""}From retained version {selectedVersion}.</p>
+              {passageRefs.length === 0 ? <p className="muted">No passages are available for this retained version.</p> : <ul className="passage-options">{passageRefs.filter((ref) => showAll || cited.has(ref.passageId) || draft.passageIds.includes(ref.passageId) || !structural.has(ref.passageId)).map((ref) => {
+                const index = position(ref.passageId);
+                const name = index >= 0 ? `Passage ${index + 1}` : `Passage [${ref.passageId}]`;
+                return <PassageOption key={ref.passageId} sourceRef={ref} name={name} cited={cited.has(ref.passageId)}
+                  checked={draft.passageIds.includes(ref.passageId)} inspect={inspect}
+                  onCheckedChange={(checked) => onChange({ ...draft, versionId: selectedVersion, passageIds: checked
+                    ? [...new Set([...draft.passageIds, ref.passageId])]
+                    : draft.passageIds.filter((id) => id !== ref.passageId) })} />;
+              })}</ul>}
+              {hiddenCount > 0 && <Button className="text-button" type="button" onClick={() => setShowAll(true)}>Show {hiddenCount} heading{hiddenCount === 1 ? "" : "s"}, labels and dividers</Button>}
             </fieldset>
           </div>
         </div>
@@ -1231,23 +1338,69 @@ function WorkCard({
   );
 }
 
-function BriefCard({ item, claims, inspect }: { item: BriefItem; claims: ClaimMap; inspect: InspectPassage }) {
-  const lookup = useSourceLookup();
+function PassageOption({ sourceRef, name, cited, checked, onCheckedChange, inspect }: {
+  sourceRef: SourceRef; name: string; cited: boolean; checked: boolean;
+  onCheckedChange: (checked: boolean) => void; inspect: InspectPassage;
+}) {
+  const excerpt = usePassage(sourceRef)?.excerpt ?? null;
+  const excerptId = `excerpt-${sourceRef.passageId}`;
+  return <li className={`passage-option${checked ? " passage-option-checked" : ""}`}>
+    <label>
+      <input type="checkbox" checked={checked} aria-describedby={excerpt ? excerptId : undefined}
+        onChange={(event) => onCheckedChange(event.currentTarget.checked)} />
+      <span className="passage-option-text">
+        <span className="passage-option-name">{name}{cited && <Badge tone="available">Cited in answer</Badge>}</span>
+        {excerpt && <span className="passage-option-excerpt" id={excerptId}><QuotedText text={excerpt} /></span>}
+      </span>
+    </label>
+    <Button className="text-button" type="button" onClick={() => inspect(sourceRef)} aria-label={`Read ${name.toLowerCase()} in full`}>Read</Button>
+  </li>;
+}
+
+function BriefCard({ item, claims, inspect, sources, assessment, assessmentClaims }: {
+  item: BriefItem; claims: ClaimMap; inspect: InspectPassage; sources: SourceCatalogEntry[];
+  assessment?: AssessmentResult; assessmentClaims: ClaimMap;
+}) {
+  const source = sourceFor(item, sources);
+  const recommendation = claims.get(item.dispositionClaimId);
+  const review = assessment?.artifactReviews.find((entry) => entry.caseId === item.caseId && entry.artifactId === item.artifactId);
+  const work = assessment?.cases.find((entry) => entry.caseId === item.caseId)?.artifactWork.find((entry) => entry.artifactId === item.artifactId);
+  // The same checks the export carries as blocking checks for this file.
+  const checks = claimsFor([...(work?.blockerClaimIds ?? []), ...(work?.verificationClaimIds ?? [])], assessmentClaims)
+    .filter((claim) => claim.sourceRefs.some((ref) => ref.versionId === item.versionId));
+  const adaptations = adaptationsFor(review, assessmentClaims);
+  const evidence = item.claimIds.filter((id) => id !== item.dispositionClaimId);
   return (
     <article className="brief-card">
-      <div className="card-heading">
-        <div className="avatar-title-row">
-          <AvatarCircle name={item.caseId} />
-          <div>
-            <p className="eyebrow">Case <span title={item.caseId}>{lookup.caseTitle(item.caseId)}</span> · <span className="token-pill" title={item.versionId}>[{lookup.entry(item.versionId)?.title ?? item.versionId}]</span></p>
-            <h3 title={`${item.caseId} / ${item.artifactId}`}>{lookup.artifactTitle(item)}</h3>
-          </div>
+      <header className="brief-card-heading">
+        <div>
+          <p className="eyebrow">{source ? `${source.caseTitle} · version ${item.versionId}` : <>Case {item.caseId} · <span className="token-pill">[{item.versionId}]</span></>}</p>
+          <h4>{source?.title ?? `Artifact ${item.artifactId}`}</h4>
         </div>
         <Badge tone={item.disposition}>{label(item.disposition)}</Badge>
-      </div>
-      <div className="source-links"><a href={`/api/evidence/originals/${encodeURIComponent(item.versionId)}`}>Download exact selected original</a></div>
-      <ClaimGroup title="Reviewed disposition recommendation" ids={[item.dispositionClaimId]} claims={claims} inspect={inspect} />
-      <ClaimGroup title="Supporting checked claims" ids={item.claimIds.filter((id) => id !== item.dispositionClaimId)} claims={claims} inspect={inspect} />
+      </header>
+      <ol className="brief-sections">
+        <li className="brief-section">
+          <h5>What to reuse</h5>
+          {recommendation ? <><p className="brief-lead">{recommendation.text}</p><PassageCitations refs={recommendation.sourceRefs} sources={sources} onOpen={inspect} /></>
+            : <p className="muted">No checked recommendation text is available.</p>}
+        </li>
+        {adaptations.length > 0 && <li className="brief-section">
+          <h5>Change before use</h5>
+          {adaptations.map((adaptation, index) => <p key={index}>{adaptation.text}</p>)}
+        </li>}
+        <li className="brief-section brief-section-checks">
+          <h5>Check before use {checks.length > 0 && <Badge tone="adapt">{`${checks.length} to do`}</Badge>}</h5>
+          {checks.length ? <CheckList checks={checks} review={review} sources={sources} inspect={inspect} />
+            : <p className="muted">No checks were recorded. That is not a guarantee the work is safe to reuse.</p>}
+        </li>
+        {evidence.length > 0 && <li className="brief-section">
+          <details className="brief-evidence"><summary>Evidence behind this brief ({evidence.length})</summary>
+            <ClaimGroup title="Checked claims" ids={evidence} claims={claims} inspect={inspect} sources={sources} />
+          </details>
+        </li>}
+      </ol>
+      <a className="text-button brief-download" href={`/api/evidence/originals/${encodeURIComponent(item.versionId)}`}>Download the exact file version</a>
     </article>
   );
 }
@@ -1273,7 +1426,10 @@ function PackExport({ session, expiresAt }: { session: Session; expiresAt: strin
       });
       if (!response.ok) {
         if (response.status === 410) setExpired(true);
-        throw new Error(response.status === 503 ? "Export blocked: exact source evidence is unavailable or corrupt. No replacement version was used." : `Export unavailable (HTTP ${response.status}). A ready owned unexpired checked brief is required.`);
+        throw new Error(response.status === 503 ? "We couldn't export: a source file this brief cites can't be read right now. Nothing was swapped in. Try again later."
+          : response.status === 410 ? "This brief has expired, so it can't be exported. Packs you already downloaded still work."
+          : response.status === 404 || response.status === 401 ? "We couldn't find this brief for this browser. Reopen it from History & Saved, then export again."
+          : `We couldn't export this brief (error ${response.status}). Try again in a moment.`);
       }
       const blob = await response.blob();
       if (request.signal.aborted) return;
@@ -1295,15 +1451,15 @@ function PackExport({ session, expiresAt }: { session: Session; expiresAt: strin
     <div className="pack-export-info">
       <div className="card-icon-title">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" /></svg>
-        <h3 id="pack-title">Export evidence-linked starter pack</h3>
+        <h3 id="pack-title">Export this brief</h3>
       </div>
-      <p className="field-hint">Deterministic export of the checked brief, selected version hashes, and verbatim excerpts. Fictional data only; originals are linked, not bundled.</p>
+      <p className="field-hint">Includes what to reuse, the change, every check before use, and the exact source excerpts. Original files are linked, not bundled.</p>
     </div>
     <div className="action-row">
       <button className="primary-button" type="button" disabled={busy || expired} onClick={() => void download("markdown")}>Download Markdown pack</button>
       <button className="secondary-button" type="button" disabled={busy || expired} onClick={() => void download("json")}>Download JSON manifest</button>
     </div>
-    {busy && <p role="status">Validating selected sources and preparing export…</p>}
+    {busy && <p role="status">Preparing the download…</p>}
     {expired && <p role="alert">Job expired. No new export is available; already downloaded packs remain readable offline.</p>}
     {error && <p className="notice notice-error" role="alert">{error}</p>}
   </section>;
@@ -1324,7 +1480,7 @@ function readBrowserJobs() {
   catch { return { entries: [] as LocalJob[], error: "Local History/Saved persistence failed. Browser storage may be unavailable or full; use browser settings to clear retained data. The main workflow still works in this tab." }; }
 }
 
-function EvidencePassage({ sourceRef, preview = false, plainLanguage = false }: { sourceRef: SourceRef; preview?: boolean; plainLanguage?: boolean }) {
+function EvidencePassage({ sourceRef, preview = false }: { sourceRef: SourceRef; preview?: boolean }) {
   const [passage, setPassage] = useState<PassageView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1367,46 +1523,79 @@ function EvidencePassage({ sourceRef, preview = false, plainLanguage = false }: 
       {error && <p role="alert" className="notice notice-error">{error}</p>}
       {passage && (
         <div className={`passage-content${preview ? " passage-preview" : ""}`}>
-          <div className="badge-row">{plainLanguage ? <Badge tone="fictional">Past example</Badge> : <><Badge tone="fictional">Fictional record</Badge><Badge>{label(passage.sourceKind)}</Badge></>}</div>
           <h3>{passage.title}</h3>
-          {passage.statedDate ? <p className="muted">{plainLanguage ? passage.statedDate : `Stated date: ${passage.statedDate}`}</p> : !plainLanguage && <p className="muted">No stated date</p>}
-          <blockquote>{inlineMarkdown(passage.excerpt)}</blockquote>
-          {Object.keys(passage.location).length > 0 && (
+          <p className="passage-provenance">Fictional source{passage.statedDate ? ` · ${passage.statedDate}` : ""}{passage.sourceKind !== "native" ? ` · ${label(passage.sourceKind)}` : ""}</p>
+          <blockquote><QuotedText text={passage.excerpt} /></blockquote>
+          <details className="passage-record">
+            <summary>Retained source details</summary>
             <dl className="location-list">
-              {locationEntries(passage.location).map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+              <div><dt>Version</dt><dd>{passage.versionId}</dd></div>
+              <div><dt>Passage</dt><dd>{passage.passageId}</dd></div>
+              {Object.entries(passage.location).map(([key, value]) => <div key={key}><dt>{key.replace(/([a-z])([A-Z])/g, "$1 $2")}</dt><dd>{Array.isArray(value) ? value.join(", ") : value === null ? "Not stated" : String(value)}</dd></div>)}
             </dl>
-          )}
-          <div className="source-links"><a href={`/api/evidence/originals/${encodeURIComponent(passage.versionId)}`}>{plainLanguage ? "Download original" : "Download exact fictional original"}</a></div>
+          </details>
+          <div className="source-links"><a href={`/api/evidence/originals/${encodeURIComponent(passage.versionId)}`}>Download retained original</a></div>
         </div>
       )}
     </>
   );
 }
 
-function inlineMarkdown(text: string): ReactNode[] {
-  return text.split(/(\*\*.+?\*\*|`[^`\n]+`)/g).map((part, index) => {
-    if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) return <strong key={index}>{part.slice(2, -2)}</strong>;
-    if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) return <code key={index}>{part.slice(1, -1)}</code>;
-    return part;
-  });
-}
 
 function EvidenceWorkspace({ sourceRef, onInspect, children }: {
   sourceRef: SourceRef | null;
   onInspect: (ref: SourceRef | null) => void;
   children: ReactNode;
 }) {
-  const lookup = useSourceLookup();
-  return <div className="evidence-workspace">
+  const [desktop, setDesktop] = useState(() => window.matchMedia("(min-width: 1280px)").matches);
+  const pane = useRef<HTMLElement>(null);
+  const open = sourceRef !== null;
+  const closeInspection = useEffectEvent(() => onInspect(null));
+  useEffect(() => {
+    const media = window.matchMedia("(min-width: 1280px)");
+    const update = () => setDesktop(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  useEffect(() => {
+    if (!open || !desktop) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panel = pane.current;
+    panel?.focus({ preventScroll: true });
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        closeInspection();
+      }
+    };
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("keydown", escape);
+      if (opener?.isConnected && !opener.closest("[hidden], [inert]")
+        && (panel?.contains(document.activeElement) || document.activeElement === document.body)) {
+        opener.focus({ preventScroll: true });
+      }
+    };
+  }, [sourceRef, open, desktop]);
+  const content = sourceRef && <EvidencePassage key={sourceRefKey(sourceRef)} sourceRef={sourceRef} />;
+  return <div className="evidence-workspace" data-inspecting={open && desktop ? "" : undefined}>
     <div className="evidence-main">{children}</div>
-    <WorkflowDrawer open={sourceRef !== null} onOpenChange={(next) => { if (!next) onInspect(null); }}
-      title="Exact passage"
-      description="Source inspection · fictional. Inspecting a source does not select work or establish its applicability to this request.">
-      {sourceRef && <>
-        <p className="record-id" title={`${sourceRef.caseId} / ${sourceRef.artifactId} · ${sourceRef.versionId} · ${sourceRef.passageId}`}>Case {lookup.caseTitle(sourceRef.caseId)} · Artifact {lookup.artifactTitle(sourceRef)} · Retained version {sourceRef.versionId} · {lookup.passageLabel(sourceRef)}</p>
-        <EvidencePassage key={JSON.stringify(sourceRef)} sourceRef={sourceRef} />
-      </>}
-    </WorkflowDrawer>
+    {desktop ? open && <aside className="evidence-pane" aria-label="Source inspection" tabIndex={-1} ref={pane}>
+      <div className="dialog-header"><h2>Exact passage</h2>
+        <button className="icon-button" type="button" onClick={() => onInspect(null)} aria-label="Close passage">Close</button></div>
+      {content}
+    </aside> : <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onInspect(null); }}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="evidence-backdrop" />
+        <Dialog.Popup className="evidence-dialog" aria-modal="true">
+          <div className="dialog-header">
+            <Dialog.Title>Exact passage</Dialog.Title>
+            <Dialog.Close className="icon-button" aria-label="Close passage">Close</Dialog.Close>
+          </div>
+          {content}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>}
   </div>;
 }
 
@@ -1450,25 +1639,10 @@ function SuggestionList({ suggestions, onChoose }: { suggestions: typeof suggest
   </Button>)}</div>;
 }
 
-function TemplatePicker({ onChoose }: { onChoose: (request: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const applied = useRef(false);
-  const matches = suggestedRequests.filter((item) => `${item.title} ${item.basis} ${item.focus}`.toLowerCase().includes(query.trim().toLowerCase()));
-  return <WorkflowDrawer open={open} onOpenChange={(next) => { if (next) applied.current = false; setOpen(next); }}
-    trigger={<Button type="button" className="text-button">Use a template</Button>}
-    title="Use a template" description="Choose a fictional scenario, then edit it for your client. Nothing is submitted automatically."
-    finalFocus={() => applied.current ? document.getElementById("client-request") : true}>
-    <label className="field-label" htmlFor="template-search">Search templates</label>
-    <Input id="template-search" className="source-search" value={query} onValueChange={setQuery} placeholder="Search scenarios, clients, or focus…" />
-    <SuggestionList suggestions={matches} onChoose={(value) => { applied.current = true; onChoose(value); setOpen(false); }} />
-    {matches.length === 0 && <div className="empty-state"><p>No templates match “{query}”.</p><Button type="button" className="secondary-button" onClick={() => setQuery("")}>Clear search</Button></div>}
-  </WorkflowDrawer>;
-}
-
 function App({ active }: { active: boolean }) {
   const lookup = useSourceLookup();
   const [step, setStep] = useState(1);
+  const [briefError, setBriefError] = useState<string | null>(null);
   const [request, setRequest] = useState("");
   const uploads = usePrivateUploads();
   const [attachmentIds, setAttachmentIds] = useState<string[]>([]);
@@ -1715,18 +1889,6 @@ function App({ active }: { active: boolean }) {
     }
     return [...groups];
   }, [assessment]);
-  const nextActionGroups = useMemo(() => {
-    const groups = new Map<string, { caseId: string; artifactId: string; claims: Claim[] }>();
-    for (const action of assessment?.nextActions ?? []) {
-      const claim = assessmentClaims.get(action.claimId);
-      if (!claim) continue;
-      const key = `${action.caseId} ${action.artifactId}`;
-      const group = groups.get(key);
-      if (group) group.claims.push(claim);
-      else groups.set(key, { caseId: action.caseId, artifactId: action.artifactId, claims: [claim] });
-    }
-    return [...groups.values()];
-  }, [assessment, assessmentClaims]);
   const workChoices = useMemo(() => (assessment?.cases ?? []).flatMap((caseItem) => caseItem.artifactWork.map((item) => {
     const sourceRefs = checkedArtifactRefs(caseItem.caseId, caseItem.availability, item, assessmentClaims);
     return {
@@ -1740,10 +1902,26 @@ function App({ active }: { active: boolean }) {
       key: `${caseItem.caseId}\u0000${item.artifactId}`,
     };
   })), [assessment, assessmentClaims, selectionSources]);
-  const selectedCount = workChoices.filter(({ key }) => workDrafts[key]?.selected).length;
-  const selections: Selection[] = workChoices.flatMap(({ caseId, item, selectionRefs, key }) => {
-    const draft = workDrafts[key];
-    if (!draft?.selected) return [];
+  const selectableWorkChoices = useMemo(() => workChoices.filter(({ caseId, availability, item, selectionRefs }) =>
+    item.disposition !== null && item.availability !== "unavailable" && (availability === "available" || availability === "partial")
+    && assessment?.artifactReviews.some((review) => review.caseId === caseId && review.artifactId === item.artifactId && review.role === "starting_point" && review.verdict === "supported" && review.decision.disposition === item.disposition)
+    && claimsFor(item.claimIds, assessmentClaims).length > 0 && selectionRefs.length > 0), [workChoices, assessmentClaims, assessment]);
+  const startingPoint = selectableWorkChoices.find(({ caseId, item }) => caseId === checkedLeads[0]?.caseId
+    && checkedLeads[0].usefulArtifactIds.includes(item.artifactId));
+  // The brief starts from the answer's starting point and the passages the answer cites; changing it is optional.
+  const draftFor = ({ key, selectionRefs, sourceRefs }: { key: string; selectionRefs: SourceRef[]; sourceRefs: SourceRef[] }): WorkDraft => {
+    const saved = workDrafts[key];
+    if (saved) return saved;
+    const versionId = selectionRefs[0]?.versionId ?? "";
+    if (key !== startingPoint?.key) return { selected: false, versionId, passageIds: [] };
+    const cited = new Set(sourceRefs.filter((ref) => ref.versionId === versionId).map((ref) => ref.passageId));
+    return { selected: true, versionId, passageIds: selectionRefs.filter((ref) => ref.versionId === versionId && cited.has(ref.passageId)).map((ref) => ref.passageId) };
+  };
+  const selectedCount = workChoices.filter((choice) => draftFor(choice).selected).length;
+  const selections: Selection[] = workChoices.flatMap((choice) => {
+    const { caseId, item, selectionRefs } = choice;
+    const draft = draftFor(choice);
+    if (!draft.selected) return [];
     const passages = Array.from(new Set(selectionRefs
       .filter((ref) => ref.versionId === draft.versionId && draft.passageIds.includes(ref.passageId))
       .map((ref) => ref.passageId)));
@@ -1771,6 +1949,7 @@ function App({ active }: { active: boolean }) {
     pollController.current?.abort();
     briefController.current?.abort();
     setWorkDrafts({});
+    setBriefError(null);
     setPassageRef(null);
     setSubmittingBrief(false);
     setJob(null);
@@ -1797,7 +1976,7 @@ function App({ active }: { active: boolean }) {
       if (submissionId !== requestSubmissionId.current || controller.signal.aborted) return;
       if (response.status !== 202) {
         const message = await admissionFailure(response, "Request");
-        if (submissionId === requestSubmissionId.current && !controller.signal.aborted) setServiceError(message);
+        if (submissionId === requestSubmissionId.current && !controller.signal.aborted) requestFailed(message, clarification);
         return;
       }
       const result: unknown = await response.json();
@@ -1819,16 +1998,23 @@ function App({ active }: { active: boolean }) {
       ]);
       setJob(null);
       setWorkDrafts({});
+    setBriefError(null);
       setPollMode("assessment");
       setStep(2);
     } catch {
       if (submissionId === requestSubmissionId.current && !controller.signal.aborted) {
-        setServiceError("The service could not be reached. Your request was not confirmed.");
+        requestFailed("We couldn't reach the service. Nothing was sent, and your text is kept. Check your connection and try again.", clarification);
       }
     } finally {
       if (submissionId === requestSubmissionId.current) setSubmittingRequest(false);
       if (requestController.current === controller) requestController.current = null;
     }
+  }
+
+  function requestFailed(message: string, clarification: boolean) {
+    setServiceError(message);
+    if (!clarification) setStep(1);
+    requestAnimationFrame(() => document.getElementById("service-error")?.focus());
   }
 
   async function submitRequest(event: FormEvent<HTMLFormElement>) {
@@ -1870,6 +2056,7 @@ function App({ active }: { active: boolean }) {
     setPassageRef(null);
     setPollMode(null);
     setWorkDrafts({});
+    setBriefError(null);
     setQuestionAnswers("");
     setRequestMessages([]);
     setSubmittingRequest(false);
@@ -1899,6 +2086,10 @@ function App({ active }: { active: boolean }) {
     ]);
   }
 
+  function showBriefError(message: string) {
+    setBriefError(message);
+  }
+
   async function submitBrief() {
     if (!session || !selectionsValid || submittingBrief) return;
     const generation = sessionGeneration.current;
@@ -1906,7 +2097,7 @@ function App({ active }: { active: boolean }) {
     const controller = new AbortController();
     briefController.current = controller;
     setSubmittingBrief(true);
-    setServiceError(null);
+    setBriefError(null);
     try {
       const body: StartBriefRequest = { selections };
       const response = await fetch(`/api/jobs/${encodeURIComponent(session.jobId)}/brief`, {
@@ -1920,14 +2111,14 @@ function App({ active }: { active: boolean }) {
       });
       if (generation !== sessionGeneration.current || controller.signal.aborted) return;
       if (response.status !== 202) {
-        const message = await admissionFailure(response, "Brief");
-        if (generation === sessionGeneration.current && !controller.signal.aborted) setServiceError(message);
+        const message = await briefFailure(response);
+        if (generation === sessionGeneration.current && !controller.signal.aborted) showBriefError(message);
         return;
       }
       const receipt: unknown = await response.json();
       if (generation !== sessionGeneration.current || controller.signal.aborted) return;
       if (!isStartBriefResponse(receipt) || receipt.jobId !== session.jobId) {
-        setServiceError("The service returned an unsupported brief receipt. No unchecked brief is shown.");
+        showBriefError("The service sent back a reply we couldn't read, so no brief is shown. Try again.");
         return;
       }
       setJob((current) => current ? { ...current, brief: undefined, briefState: receipt.briefState } : current);
@@ -1935,7 +2126,7 @@ function App({ active }: { active: boolean }) {
       setStep(4);
     } catch {
       if (generation === sessionGeneration.current && !controller.signal.aborted) {
-        setServiceError("The service could not be reached. The brief was not confirmed.");
+        showBriefError("We couldn't reach the service. The brief wasn't started. Check your connection and try again.");
       }
     } finally {
       if (generation === sessionGeneration.current && briefController.current === controller) setSubmittingBrief(false);
@@ -1943,11 +2134,8 @@ function App({ active }: { active: boolean }) {
     }
   }
 
-  function getDraft(key: string, sourceRefs: SourceRef[]): WorkDraft {
-    return workDrafts[key] ?? { selected: false, versionId: sourceRefs[0]?.versionId ?? "", passageIds: [] };
-  }
-
   function updateDraft(key: string, next: WorkDraft) {
+    setBriefError(null);
     setWorkDrafts((current) => ({ ...current, [key]: next }));
   }
 
@@ -1955,28 +2143,41 @@ function App({ active }: { active: boolean }) {
   const briefState = job?.briefState ?? "not_started";
   const assessmentAvailable = assessmentState === "ready" && !!assessment;
   const rechecking = submittingRequest || pollMode === "assessment" || pollMode === "restore";
-  const selectableWorkChoices = useMemo(() => workChoices.filter(({ caseId, availability, item, selectionRefs }) =>
-    item.disposition !== null && item.availability !== "unavailable" && (availability === "available" || availability === "partial")
-    && assessment?.artifactReviews.some((review) => review.caseId === caseId && review.artifactId === item.artifactId && review.role === "starting_point" && review.verdict === "supported" && review.decision.disposition === item.disposition)
-    && claimsFor(item.claimIds, assessmentClaims).length > 0 && selectionRefs.length > 0), [workChoices, assessmentClaims, assessment]);
   const nonSelectableWorkChoices = useMemo(() => {
     const eligibleKeys = new Set(selectableWorkChoices.map((w) => w.key));
     return workChoices.filter((w) => !eligibleKeys.has(w.key));
   }, [workChoices, selectableWorkChoices]);
-  const supportedClaimsCount = assessment?.claims.length ?? 0;
-  const withheldClaimsCount = assessment?.withheldClaimCount ?? 0;
-  const totalEvaluatedClaims = supportedClaimsCount + withheldClaimsCount;
-  const supportedPct = totalEvaluatedClaims > 0 ? Math.round((supportedClaimsCount / totalEvaluatedClaims) * 100) : 100;
-  const withheldPct = 100 - supportedPct;
+  const conclusion = assessment && visibleConclusion(assessment, assessmentClaims);
+  const hasReviewDetails = Boolean(assessment && (assessment.withheldClaimCount || assessment.missingEvidenceRequests.length
+    || incompleteEvidenceRequests || checkedLeads.length || checkedContrasts.length || unrankedComparisons.length));
+  const caseTitles = new Map((selectionSources ?? []).map((source) => [source.caseId, source.caseTitle]));
+  const usefulClaims = (assessment?.claims ?? []).filter((claim) => !isRoutineClaim(claim));
+  const briefSummary = selections.length === 0 ? "No passages chosen yet" : selections.map((selection) => {
+    const source = sourceFor(selection, selectionSources ?? []);
+    const numbers = selection.passageIds.map((id) => (source?.passages.findIndex((passage) => passage.passageId === id) ?? -1) + 1).filter((n) => n > 0).sort((a, b) => a - b);
+    const list = numbers.length > 1 ? `${numbers.slice(0, -1).join(", ")} and ${numbers.at(-1)}` : `${numbers[0] ?? selection.passageIds.length}`;
+    return `Brief uses ${source?.title ?? label(selection.artifactId)} · passage${numbers.length === 1 ? "" : "s"} ${list}`;
+  }).join("; ");
+  const evidenceGaps = (assessment?.cases ?? []).flatMap((item) => {
+    const name = caseTitles.get(item.caseId) ?? label(item.caseId);
+    const missing = item.artifactWork.filter((work) => work.availability === "unavailable")
+      .map((work) => `${name}: ${sourceFor({ caseId: item.caseId, artifactId: work.artifactId, versionId: "" }, [])?.title ?? label(work.artifactId)} ${work.exclusionReasons[0] ? `— ${work.exclusionReasons[0]}` : "is not retained"}`);
+    if (missing.length) return missing;
+    return item.availability === "available" ? [] : [`${name}: ${item.availability === "partial" ? "some files in this case couldn’t be read, so the answer can’t rely on it" : "this case’s files couldn’t be read"}`];
+  }).concat(claimsFor(assessment?.missingEvidenceRequests.map((item) => item.claimId) ?? [], assessmentClaims).map((claim) => claim.text));
+  function refineRequest() {
+    const thread = document.querySelector<HTMLDetailsElement>("details.request-thread");
+    if (thread) thread.open = true;
+    requestAnimationFrame(() => { const box = document.getElementById("follow-up-message"); box?.scrollIntoView({ block: "center" }); box?.focus(); });
+  }
 
   return (
     <EvidenceWorkspace sourceRef={passageRef} onInspect={setPassageRef}>
       <section className="workflow" aria-labelledby="workflow-title">
         <div className="intro-toolbar">
           <div className="intro">
-            <Badge tone="fictional">Fictional examples only</Badge>
-            <h1 id="workflow-title">What can past work help you deliver?</h1>
-            <p>Match client constraints against verified past examples and assemble an evidence-grounded reuse brief.</p>
+            <h1 id="workflow-title">{step > 1 ? "Answer for your request" : "Ask about past work"}</h1>
+            {step === 1 && <p>Describe a client request to find relevant examples and see what you can reuse or still need to verify.</p>}
           </div>
           <div className="workflow-actions">
             <WorkflowDrawer open={historyOpen && active} onOpenChange={setHistoryOpen}
@@ -2015,16 +2216,17 @@ function App({ active }: { active: boolean }) {
             {(session || previousJob || step > 1) && <Button className="secondary-button new-request-button" type="button" onClick={startNewRequest}>New request</Button>}
           </div>
         </div>
-        <nav className="step-nav" aria-label="Workflow steps">
+        {step > 1 && <nav className="step-nav" aria-label="Workflow steps">
           <ol>{stepNames.map((name, index) => (
             <li key={name} className={step === index + 1 ? "step-current" : step > index + 1 ? "step-complete" : ""} aria-current={step === index + 1 ? "step" : undefined}>
               <span className="step-number">{index + 1}</span><span>{name}</span>
             </li>
           ))}</ol>
-        </nav>
+        </nav>}
 
-        {serviceError && <p role="alert" className="notice notice-error">{serviceError}</p>}
-        {step > 1 && request.trim() && <section className="submitted-request request-thread" aria-labelledby="conversation-title">
+        {serviceError && <p role="alert" id="service-error" tabIndex={-1} className="notice notice-error">{serviceError}</p>}
+        {step > 1 && request.trim() && <details className="submitted-request request-thread" open={!assessmentAvailable}>
+          <summary>Request and follow-ups</summary>
           <div className="submitted-request-top">
             <div>
               <h2 id="conversation-title">Your conversation</h2>
@@ -2058,18 +2260,17 @@ function App({ active }: { active: boolean }) {
           </div>}
           {step > 2 && <Button className="secondary-button" type="button" onClick={() => setStep(2)}>Continue conversation</Button>}
           {job && <p className="field-hint job-expiry-line">Expires <time dateTime={job.expiresAt}>{new Date(job.expiresAt).toLocaleString()}</time> (7-day job window · downloaded packs stay on your device).</p>}
-        </section>}
-        {step > 1 && job && <JobTimings job={job} />}
+          {job && <JobTimings job={job} />}
+        </details>}
 
         {step === 1 && active && (
           <div className="step-one-grid">
             <section className="screen request-composer" aria-labelledby="request-title">
-              <div className="composer-heading"><h2 id="request-title">Start a conversation</h2><TemplatePicker onChoose={setRequest} /></div>
               <form onSubmit={submitRequest} className="request-form">
                 <Field.Root name="request">
-                  <Field.Label htmlFor="client-request">Client request <span className="required-star" aria-hidden="true">*</span></Field.Label>
-                  <Field.Description id="request-hint" className="field-hint">Tell us what arrived from the client and what you need to deliver. Add files for context; refine the request with follow-ups after checking. Do not include sensitive personal data.</Field.Description>
-                  <Field.Control render={<textarea id="client-request" aria-describedby="request-hint request-privacy-summary" rows={8} maxLength={6000} required={!attachmentIds.length} placeholder="What past work could help with this client request?" />} value={request} onValueChange={setRequest} />
+                  <Field.Label htmlFor="client-request" id="request-title">Client request</Field.Label>
+                  <Field.Description id="request-hint" className="field-hint">What do you need to deliver? Include any constraints. Leave out sensitive personal data.</Field.Description>
+                  <Field.Control render={<textarea id="client-request" aria-describedby="request-hint request-privacy-summary" rows={5} maxLength={6000} required={!attachmentIds.length} placeholder="Describe your request or pick an example…" />} value={request} onValueChange={setRequest} />
                   <span className="request-character-count">{request.length.toLocaleString()} / 6,000</span>
                 </Field.Root>
                 <RequestAttachments selected={attachmentIds} onChange={setAttachmentIds} />
@@ -2093,17 +2294,17 @@ function App({ active }: { active: boolean }) {
                 </Popover.Root>
                 {modelInfoError && <p className="notice notice-error" role="alert">Model processing configuration is unavailable. Reload before submitting.</p>}
                 <div className="form-submit-row">
-                  <Button className="primary-button" type="submit" disabled={submittingRequest || (!request.trim() && !attachmentIds.length) || attachmentIds.some((id) => !uploads.sources.some((source) => source.id === id && source.hasText)) || !modelInfo}>{submittingRequest ? "Sending request…" : "Send request"}</Button>
+                  <Button className="primary-button" type="submit" disabled={submittingRequest || (!request.trim() && !attachmentIds.length) || attachmentIds.some((id) => !uploads.sources.some((source) => source.id === id && source.hasText)) || !modelInfo}>{submittingRequest ? "Sending request…" : "Find past examples"}</Button>
                 </div>
               </form>
             </section>
             <section className="screen request-suggestions" aria-labelledby="suggestions-title">
               <div className="suggestions-header">
-                <h3 id="suggestions-title">Suggested requests</h3>
-                <p className="field-hint">Start with a fictional scenario. Make it your own.</p>
+                <h2 id="suggestions-title">Try an example</h2>
+                <p className="field-hint">Pick a fictional request to fill the form. You can edit it before sending.</p>
               </div>
               <SuggestionList suggestions={suggestedRequests} onChoose={(value) => { setRequest(value); document.getElementById("client-request")?.focus(); }} />
-              <p className="suggestions-footnote">Templates fill the editor, not the submit button. Review the scope and constraints before checking.</p>
+              <div className="suggestions-footnote">Just looking? <a href="/?sources">Browse case files</a> or <a href="/?knowledge">read decisions and lessons</a>.</div>
             </section>
           </div>
         )}
@@ -2124,10 +2325,7 @@ function App({ active }: { active: boolean }) {
         {step === 2 && (
           <section className="screen" aria-labelledby="examples-title">
             <div className="screen-heading">
-              <span className="step-kicker">Step 2 of 4</span>
-              <h2 id="examples-title">Checked past examples</h2>
-              <span className="title-accent-bar" aria-hidden="true" />
-              <p>Verified fictional precedent, dimension comparisons, and required checks.</p>
+              <h2 id="examples-title" className="sr-heading">Checked answer</h2>
             </div>
             <div className="assessment-layout">
             <section className="current-assessment" aria-labelledby="current-assessment-title">
@@ -2142,47 +2340,25 @@ function App({ active }: { active: boolean }) {
             {assessmentState === "reconciliation_required" && <div className="notice notice-warning" role="alert"><strong>Assessment needs operator reconciliation.</strong> {job?.error?.message ?? "The service could not establish the dispatch outcome. No automatic retry was made."}</div>}
             {assessmentState === "ready" && !assessment && <div className="notice notice-error" role="alert">The service did not return a supported checked assessment. No result is shown.</div>}
             {!session && !submittingRequest && <p className="notice notice-warning" role="status">No current checked answer is available. No selections or dependent brief remain.{previousJob ? " Previous content is historical only." : ""}</p>}
-            {assessmentAvailable && (
-              <Tabs.Root defaultValue="overview" className="assessment-tabs">
+            {assessmentAvailable && conclusion && <>
+              <CheckedAnswer assessment={assessment} conclusion={conclusion} leads={checkedLeads}
+                startingPoint={startingPoint}
+                claims={assessmentClaims} sources={selectionSources ?? []} caseTitles={caseTitles} inspect={setPassageRef}
+                gaps={evidenceGaps} onRefine={refineRequest}
+                brief={selectableWorkChoices.length ? {
+                  make: () => void submitBrief(), busy: submittingBrief, ready: selectionsValid && Boolean(session), error: step === 2 ? briefError : null,
+                  summary: briefSummary,
+                  change: () => { setBriefError(null); setStep(3); requestAnimationFrame(() => document.getElementById("work-title")?.focus()); },
+                } : undefined} />
+              <Tabs.Root defaultValue={hasReviewDetails ? "overview" : "coverage"} className="assessment-tabs">
                 <Tabs.List className="workflow-tabs" aria-label="Assessment views">
-                  <Tabs.Tab value="overview">Overview</Tabs.Tab>
-                  <Tabs.Tab value="claims">Checked claims ({assessment.claims.length})</Tabs.Tab>
+                  {hasReviewDetails && <Tabs.Tab value="overview">Review details</Tabs.Tab>}
+                  <Tabs.Tab value="claims">Supporting claims ({usefulClaims.length})</Tabs.Tab>
                   <Tabs.Tab value="coverage">Evidence coverage ({assessment.cases.length})</Tabs.Tab>
                 </Tabs.List>
-                <Tabs.Panel value="overview">
-                <div className="anduin-overview-grid">
-                  <div className={`conclusion-panel conclusion-${visibleConclusion(assessment, assessmentClaims)}`} role="status">
-                    <span className="eyebrow">Assessment Conclusion</span>
-                    <strong>{label(visibleConclusion(assessment, assessmentClaims))}</strong>
-                    <p>{assessmentConclusions[visibleConclusion(assessment, assessmentClaims)]}</p>
-                    <div className="overview-kpis">
-                      <div><span>Checked leads</span><strong>{checkedLeads.length}</strong></div>
-                      <div><span>Next actions</span><strong>{assessment.nextActions.length}</strong></div>
-                      <div><span>Eligible work</span><strong>{selectableWorkChoices.length}</strong></div>
-                      <div><span>Cases reviewed</span><strong>{assessment.cases.length}</strong></div>
-                    </div>
-                  </div>
-                  <div className="donut-card" aria-label="Evidence review summary">
-                    <h4>Evidence review</h4>
-                    <div className="donut-layout">
-                      <svg className="donut-svg" viewBox="0 0 42 42" aria-hidden="true">
-                        <circle cx="21" cy="21" r="15.9155" fill="none" stroke="var(--chart-track)" strokeWidth="6" />
-                        <circle cx="21"
-                        cy="21"
-                        r="15.9155"
-                        fill="none" stroke="var(--chart-primary)" strokeWidth="6"
-                        strokeDasharray={`${supportedPct} ${100 - supportedPct}`}
-                        strokeDashoffset="25" />
-                        <text x="21" y="22.5" textAnchor="middle" className="donut-center-text">{supportedPct}%</text>
-                      </svg>
-                      <div className="donut-legend">
-                        <div className="legend-item"><span className="legend-swatch swatch-primary" /><span>Supported ({supportedClaimsCount})</span></div>
-                        <div className="legend-item"><span className="legend-swatch swatch-pale" /><span>Withheld ({withheldClaimsCount}) · {withheldPct}%</span></div>
-                      </div>
-                    </div>
-                    <WithheldNote count={assessment.withheldClaimCount} />
-                  </div>
-                </div>
+                {hasReviewDetails && <Tabs.Panel value="overview">
+                <WithheldNote count={assessment.withheldClaimCount} />
+
                 {(assessment.missingEvidenceRequests.length > 0 || incompleteEvidenceRequests) && <section className="content-section" aria-labelledby="missing-evidence-title">
                   <div className="section-heading"><div><p className="eyebrow">Evidence required</p><h3 id="missing-evidence-title">Missing evidence to request</h3></div></div>
                   <p className="field-hint">These requests do not offer implementation work.</p>
@@ -2191,20 +2367,10 @@ function App({ active }: { active: boolean }) {
                     <ClaimCard key={item.claimId} claim={assessmentClaims.get(item.claimId)!} inspect={setPassageRef} />,
                   )}</div>
                 </section>}
-                {nextActionGroups.length > 0 && <section className="content-section" aria-labelledby="verify-next-title">
-                  <div className="section-heading"><div><p className="eyebrow">Action Required</p><h3 id="verify-next-title">What to verify next</h3></div><span className="muted">{nextActionGroups.reduce((total, group) => total + group.claims.length, 0)} to verify</span></div>
-                  <div className="action-group-list">{nextActionGroups.map((group) => <article className="action-group" key={`${group.caseId}/${group.artifactId}`}>
-                    <div className="action-group-heading">
-                      <div className="avatar-title-row"><AvatarCircle name={group.caseId} /><h4 title={`${group.caseId} / ${group.artifactId}`}>{lookup.caseTitle(group.caseId)} / {lookup.artifactTitle(group)}</h4></div>
-                      <span className="muted">{group.claims.length} check{group.claims.length === 1 ? "" : "s"} · {new Set(group.claims.flatMap((claim) => claim.sourceRefs.map((ref) => `${ref.versionId} ${ref.passageId}`))).size} passages</span>
-                    </div>
-                    <ul className="verify-list">{group.claims.map((claim) => <VerifyItem key={claim.claimId} claim={claim} inspect={setPassageRef} />)}</ul>
-                  </article>)}</div>
-                </section>}
-                <section className="content-section" aria-labelledby="lead-title">
-                  <div className="section-heading"><div><p className="eyebrow">Checked leads</p><h3 id="lead-title">Examples that may be relevant</h3></div><span className="muted">Up to 3 leads</span></div>
-                  {checkedLeads.length === 0 ? <p className="empty-state">No supported checked leads were returned.</p> : checkedLeads.slice(0, 3).map((lead) => <div className="lead-bundle" key={lead.caseId}>
-                    <LeadCard lead={lead} claims={assessmentClaims} inspect={setPassageRef} />
+                {checkedLeads.length > 0 && <details className="section-disclosure content-section">
+                  <summary>Source files and comparisons</summary>
+                  <div className="disclosure-body">{checkedLeads.slice(0, 3).map((lead) => <div className="lead-bundle" key={lead.caseId}>
+                    <h4>{caseTitles.get(lead.caseId) ?? lead.caseId}</h4>
                     <ComparisonTable rows={assessment.comparisons.filter((row) => row.caseId === lead.caseId)} claims={assessmentClaims} inspect={setPassageRef} />
                     <section className="checked-source-cards" aria-label={`Checked source artifacts for ${lookup.caseTitle(lead.caseId)}`}>
                       <h4>Checked source artifacts</h4>
@@ -2223,8 +2389,8 @@ function App({ active }: { active: boolean }) {
                       </article>)}</div>
                       {!workChoices.some((work) => work.caseId === lead.caseId && lead.usefulArtifactIds.includes(work.item.artifactId) && work.sourceRefs.length > 0) && <p className="empty-state">No eligible checked source artifacts for this lead.</p>}
                     </section>
-                  </div>)}
-                </section>
+                  </div>)}</div>
+                </details>}
                 {checkedContrasts.length > 0 && <details className="section-disclosure content-section">
                   <summary><span id="contrast-title">Contrasts — comparisons, not recommendations</span><Badge>{`${checkedContrasts.length}`}</Badge></summary>
                   <div className="disclosure-body">
@@ -2241,18 +2407,20 @@ function App({ active }: { active: boolean }) {
                     {unrankedComparisons.map(([caseId, rows]) => <div key={caseId}><h4 title={caseId}>{lookup.caseTitle(caseId)}</h4><ComparisonTable rows={rows} claims={assessmentClaims} inspect={setPassageRef} /></div>)}
                   </div>
                 </details>}
-                </Tabs.Panel>
+                </Tabs.Panel>}
                 <Tabs.Panel value="claims">
-                  <h3>Checked facts, interpretations &amp; recommendations</h3>
-                  {assessment.claims.length === 0 ? <p className="empty-state">No checked claims were returned.</p> : <div className="claim-list">{assessment.claims.map((claim) => <ClaimCard key={claim.claimId} claim={claim} inspect={setPassageRef} assessmentGoalQuotes={assessmentGoalQuotes.get(claim.claimId)} />)}</div>}
+                  <p className="field-hint">Claims that support or limit the answer. {assessment.claims.length - usefulClaims.length} routine notes (fictional-source labels and excluded files) are summarised in Evidence coverage.</p>
+                  {usefulClaims.length === 0 ? <p className="empty-state">No supporting claims were returned.</p> : (["source_fact", "interpretation", "recommendation"] as const).map((kind) => {
+                    const group = usefulClaims.filter((claim) => claim.kind === kind);
+                    return group.length > 0 && <section className="claim-group claim-kind-group" key={kind}><h4>{label(kind)}s ({group.length})</h4>
+                      <div className="claim-list">{group.map((claim) => <ClaimCard key={claim.claimId} claim={{ ...claim, text: plainClaimText(claim) }} inspect={setPassageRef} sources={selectionSources ?? []} assessmentGoalQuotes={assessmentGoalQuotes.get(claim.claimId)} />)}</div></section>;
+                  })}
                 </Tabs.Panel>
                 <Tabs.Panel value="coverage">
-                  <h3>Evidence coverage across all cases</h3>
-                  {assessment.cases.length === 0 ? <p className="empty-state">No checked case records were returned.</p> : <div className="card-grid">{assessment.cases.map((item) => <CaseCard key={item.caseId} item={item} claims={assessmentClaims} inspect={setPassageRef} />)}</div>}
+                  {assessment.cases.length === 0 ? <p className="empty-state">No checked case records were returned.</p> : <CoverageTable assessment={assessment} claims={assessmentClaims} caseTitles={caseTitles} sources={selectionSources ?? []} inspect={setPassageRef} />}
                 </Tabs.Panel>
-                <div className="action-row"><button className="primary-button" type="button" onClick={() => setStep(3)}>Choose work from these examples ›</button></div>
               </Tabs.Root>
-            )}
+            </>}
             </section>
             </div>
             {previousJob && <AssessmentLineage previous={previousJob} current={assessmentAvailable ? assessment : undefined} inspect={setPassageRef} />}
@@ -2263,9 +2431,9 @@ function App({ active }: { active: boolean }) {
           <section className="screen" aria-labelledby="work-title">
             <div className="screen-heading">
               <span className="step-kicker">Step 3 of 4</span>
-              <h2 id="work-title">Select work for the brief</h2>
+              <h2 id="work-title" tabIndex={-1}>Change what the brief uses</h2>
               <span className="title-accent-bar" aria-hidden="true" />
-              <p>Choose eligible artifacts and select at least one verified passage for each chosen item.</p>
+              <p>The brief already uses the passages the answer cites. Change them here if you need to.</p>
             </div>
             {!assessmentAvailable && <div className="notice notice-warning" role="alert">A ready, supported assessment is required before work can be selected.</div>}
             {assessmentAvailable && workChoices.length === 0 && <div className="empty-state">No checked work artifacts are available for selection.</div>}
@@ -2273,29 +2441,31 @@ function App({ active }: { active: boolean }) {
               <>
                 {selectableWorkChoices.length > 0 && (
                   <div className="work-list">
-                    {selectableWorkChoices.map(({ caseId, availability, item, selectionRefs, key }) => (
-                      <WorkCard key={key} caseId={caseId} availability={availability} item={item} selectionRefs={selectionRefs} review={assessment.artifactReviews.find((review) => review.caseId === caseId && review.artifactId === item.artifactId)} claims={assessmentClaims} draft={getDraft(key, selectionRefs)} onChange={(next) => updateDraft(key, next)} inspect={setPassageRef} />
+                    {selectableWorkChoices.map(({ caseId, availability, item, selectionRefs, sourceRefs, key }) => (
+                      <WorkCard key={key} caseId={caseId} availability={availability} item={item} selectionRefs={selectionRefs} review={assessment.artifactReviews.find((review) => review.caseId === caseId && review.artifactId === item.artifactId)} claims={assessmentClaims} draft={draftFor({ key, selectionRefs, sourceRefs })} onChange={(next) => updateDraft(key, next)} inspect={setPassageRef} sources={selectionSources ?? []} caseTitle={caseTitles.get(caseId)} />
                     ))}
                   </div>
                 )}
                 {nonSelectableWorkChoices.length > 0 && (
                   <details className="section-disclosure content-section" open={selectableWorkChoices.length === 0}>
-                    <summary><span>Other corpus artifacts (not eligible for selection)</span><Badge>{`${nonSelectableWorkChoices.length}`}</Badge></summary>
+                    <summary><span>Other files the check read (can’t be used in a brief)</span><Badge>{`${nonSelectableWorkChoices.length}`}</Badge></summary>
                     <div className="disclosure-body work-list">
-                      {nonSelectableWorkChoices.map(({ caseId, availability, item, selectionRefs, key }) => (
-                        <WorkCard key={key} caseId={caseId} availability={availability} item={item} selectionRefs={selectionRefs} review={assessment.artifactReviews.find((review) => review.caseId === caseId && review.artifactId === item.artifactId)} claims={assessmentClaims} draft={getDraft(key, selectionRefs)} onChange={(next) => updateDraft(key, next)} inspect={setPassageRef} />
+                      {nonSelectableWorkChoices.map(({ caseId, availability, item, selectionRefs, sourceRefs, key }) => (
+                        <WorkCard key={key} caseId={caseId} availability={availability} item={item} selectionRefs={selectionRefs} review={assessment.artifactReviews.find((review) => review.caseId === caseId && review.artifactId === item.artifactId)} claims={assessmentClaims} draft={draftFor({ key, selectionRefs, sourceRefs })} onChange={(next) => updateDraft(key, next)} inspect={setPassageRef} sources={selectionSources ?? []} caseTitle={caseTitles.get(caseId)} />
                       ))}
                     </div>
                   </details>
                 )}
               </>
             )}
-            {selectedCount > 0 && !selectionsValid && <p className="notice notice-warning" role="status">Each selected artifact needs at least one verified original passage from its checked retained version.</p>}
-            {selectedCount === 0 && assessmentAvailable && workChoices.length > 0 && <p className="field-hint">No work is selected. Choosing work is required to make a brief.</p>}
             <div className="action-row action-row-split">
-              <button className="secondary-button" type="button" onClick={() => setStep(2)}>Back to checked examples</button>
-              <button className="primary-button" type="button" onClick={() => void submitBrief()} disabled={!selectionsValid || submittingBrief || !session}>{submittingBrief ? "Starting brief…" : "Check selected work"}</button>
+              <button className="secondary-button" type="button" onClick={() => setStep(2)}>Back to the answer</button>
+              <div className="submit-with-reason">
+                {!selectionsValid && assessmentAvailable && <p className="field-hint" id="brief-disabled-reason">{selectedCount === 0 ? "Choose at least one file for the brief." : "Pick at least one passage for each chosen file."}</p>}
+                <button className="primary-button" type="button" onClick={() => void submitBrief()} disabled={!selectionsValid || submittingBrief || !session} aria-describedby={selectionsValid ? undefined : "brief-disabled-reason"}>{submittingBrief ? "Starting brief…" : "Make brief"}</button>
+              </div>
             </div>
+            <BriefError message={step === 3 ? briefError : null} />
           </section>
         )}
 
@@ -2305,7 +2475,7 @@ function App({ active }: { active: boolean }) {
               <span className="step-kicker">Step 4 of 4</span>
               <h2 id="brief-title">Checked brief</h2>
               <span className="title-accent-bar" aria-hidden="true" />
-              <p>Review supported reuse recommendations, required adaptations, and verification blockers.</p>
+              <p>What to reuse, what to change, and what to check before use, ready to export.</p>
             </div>
             {(briefState === "queued" || briefState === "running" || briefState === "not_started") && (
               <div className="status-panel" role="status" aria-live="polite">
@@ -2320,17 +2490,20 @@ function App({ active }: { active: boolean }) {
             {briefState === "ready" && job?.brief && (
               <>
                 <WithheldNote count={job.brief.withheldClaimCount} />
+                {(() => {
+                  const groups = (["reuse", "adapt", "verify"] as const).map((kind) => ({ kind, items: (job.brief?.[kind] ?? []).filter((item) => claimsFor(item.claimIds, briefClaims).length > 0) }));
+                  const hints = { reuse: "Checked reusable starting points only; not production approval.", adapt: "Required adaptations must be completed before use.", verify: "BLOCKED: unresolved checks. Not approved for unchanged reuse or production." };
+                  return <>
+                    {groups.reduce((total, { items }) => total + items.length, 0) > 1 && <ul className="brief-tally" aria-label="Brief outcome">{groups.map(({ kind, items }) =>
+                      <li key={kind} className={`brief-tally-${kind}`} data-empty={items.length === 0 || undefined}><strong>{items.length}</strong> {label(kind)}</li>)}</ul>}
+                    {groups.every(({ items }) => items.length === 0) && <p className="empty-state">No supported reuse, adapt, or verify items are available.</p>}
+                    {groups.filter(({ items }) => items.length > 0).map(({ kind, items }) => <section className={`content-section brief-group brief-group-${kind}`} aria-labelledby={`brief-${kind}`} key={kind}>
+                      <div className="brief-group-heading"><Badge tone={kind}>{label(kind)}</Badge><h3 id={`brief-${kind}`}>{hints[kind]}</h3></div>
+                      <div className="brief-items">{items.map((item) => <BriefCard key={`${item.caseId}/${item.artifactId}/${item.versionId}`} item={item} claims={briefClaims} inspect={setPassageRef} sources={selectionSources ?? []} assessment={assessment} assessmentClaims={assessmentClaims} />)}</div>
+                    </section>)}
+                  </>;
+                })()}
                 {session && job.stage === "ready" && <PackExport key={session.jobId} session={session} expiresAt={job.expiresAt} />}
-                {(["reuse", "adapt", "verify"] as const).map((kind) => {
-                  const items = (job.brief?.[kind] ?? []).filter((item) => claimsFor(item.claimIds, briefClaims).length > 0);
-                  return <section className="content-section" aria-labelledby={`brief-${kind}`} key={kind}>
-                    <div className="section-heading"><div><p className="eyebrow">Disposition</p><h3 id={`brief-${kind}`}>{label(kind)}</h3></div><Badge tone={kind}>{`${items.length} item${items.length === 1 ? "" : "s"}`}</Badge></div>
-                    {kind === "verify" && items.length > 0 && <p className="notice notice-warning">BLOCKED: unresolved checks. Not approved for unchanged reuse or production.</p>}
-                    {kind === "adapt" && items.length > 0 && <p className="field-hint">Required adaptations must be completed before use.</p>}
-                    {kind === "reuse" && items.length > 0 && <p className="field-hint">Checked reusable starting points only; not production approval.</p>}
-                    {items.length === 0 ? <p className="empty-state">No supported {label(kind).toLowerCase()} items are available.</p> : <div className="card-grid">{items.map((item) => <BriefCard key={`${item.caseId}/${item.artifactId}/${item.versionId}`} item={item} claims={briefClaims} inspect={setPassageRef} />)}</div>}
-                  </section>;
-                })}
                 <details className="section-disclosure content-section">
                   <summary><span id="brief-claims-title">All checked brief claims</span><Badge>{`${job.brief.claims.length}`}</Badge></summary>
                   <div className="disclosure-body">

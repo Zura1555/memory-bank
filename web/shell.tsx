@@ -9,10 +9,10 @@ import Menu01Icon from "@hugeicons/core-free-icons/Menu01Icon";
 import Message01Icon from "@hugeicons/core-free-icons/Message01Icon";
 
 type Page = "ask" | "sources" | "knowledge";
-const pageLabels: Record<Page, string> = { ask: "Ask", sources: "Sources", knowledge: "Reviewed knowledge" };
+const pageLabels: Record<Page, string> = { ask: "Ask", sources: "Sources", knowledge: "Knowledge" };
 const destinations: { page: Page; href: string; label: string; detail: string; icon: IconSvgElement }[] = [
-  { page: "ask", href: "/", label: pageLabels.ask, detail: "Work brief builder", icon: Message01Icon },
-  { page: "sources", href: "/?sources", label: pageLabels.sources, detail: "Corpus & private files", icon: FolderLibraryIcon },
+  { page: "ask", href: "/", label: pageLabels.ask, detail: "Find examples for a request", icon: Message01Icon },
+  { page: "sources", href: "/?sources", label: pageLabels.sources, detail: "Case files & private uploads", icon: FolderLibraryIcon },
   { page: "knowledge", href: "/?knowledge", label: pageLabels.knowledge, detail: "Decisions & lessons", icon: BookOpen01Icon },
 ];
 
@@ -87,7 +87,7 @@ export function AppShell({ ask, sources, knowledge }: {
     setDrawerOpen(false);
   }
 
-  const brand = <a href="/" className="brand" aria-label="Memory Bank home"><img className="brand-mark" src="/logo.png" width="32" height="32" alt="" /></a>;
+  const brand = <a href="/" className="brand" aria-label="Memory Bank home"><img className="brand-mark" src="/logo.png" width="32" height="32" alt="" /><span className="brand-name">Memory Bank</span></a>;
   return <div className="app-shell" onClick={navigate}>
     <a className="skip-link" href="#main-content">Skip to content</a>
     <aside className="app-sidebar" aria-label="Workspace sidebar">
@@ -116,7 +116,7 @@ export function AppShell({ ask, sources, knowledge }: {
               </Drawer.Viewport>
             </Drawer.Portal>
           </Drawer.Root>
-          <span className="header-workspace">Workspace <span aria-hidden="true">/</span></span>
+          <span className="header-workspace">Memory Bank <span aria-hidden="true">/</span></span>
           <span className="header-page">{pageLabels[view.page]}</span>
         </div>
         <span className="fictional-banner">Fictional examples</span>

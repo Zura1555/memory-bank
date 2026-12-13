@@ -197,6 +197,15 @@ export function starterPackMarkdown(pack: StarterPack): string {
         `Independent review quotations: ${disagreement.reviewQuotes.map(text).join(", ") || "none recorded"}`);
     }
   }
+  // Readable checklist first: the same assessment checks listed by ID in the inventory below.
+  const byId = new Map(pack.blockingQuestions.map((claim) => [claim.claimId, claim]));
+  lines.push("", "## Check before use — not resolved by export");
+  for (const item of pack.inventory) {
+    const checks = item.blockingClaimIds.flatMap((id) => byId.get(id) ?? []);
+    lines.push("", `### ${text(item.title)} (${text(identity(item))})`);
+    if (!checks.length) lines.push("No checks were recorded for this item. That is not a safety guarantee.");
+    checks.forEach((claim, index) => lines.push(`${index + 1}. ${text(claim.text)} (${text(claim.claimId)}; evidence: ${claim.sourceRefs.map((ref) => text(ref.passageId)).join(", ") || "request only"})`));
+  }
   lines.push("", "## Selected artifact/version inventory");
   for (const item of pack.inventory) lines.push("", `### ${text(identity(item))}`, text(item.title), text(item.status),
     `SHA-256: ${item.sha256}`, `Media type: ${text(item.mimeType)} · Stated date: ${item.statedDate ?? "unknown"}`,
