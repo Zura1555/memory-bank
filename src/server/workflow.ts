@@ -4,6 +4,7 @@ import type { AssessmentResult, Selection } from "../shared/protocol.ts";
 import type { Env, WorkflowParams, UploadWorkflowParams } from "./env.ts";
 import { database, transaction } from "./db.ts";
 import { loadCorpus, type CorpusSnapshot } from "./corpus.ts";
+import { failActivePhase } from "./jobs.ts";
 import {
   claimJobRepair, loadStageAttempt, runPaidStage, ReconciliationRequired, phaseCallScheme,
   ASSESSMENT_REQUEST_PARSE, CASE_DRAFT_BASE, ASSESSMENT_SYNTHESIS,
@@ -83,20 +84,6 @@ async function readJob(env: Env, params: WorkflowParams): Promise<WorkflowJob | 
   );
   return result.rows[0] ?? null;
 }
-async function hasUnresolvedDispatch(env: Env, params: WorkflowParams): Promise<boolean> {
-  try {
-    const result = await database(env).query<{ unresolved: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM model_attempts WHERE reservation_id = $1 AND state IN ('prepared', 'dispatching', 'uncertain')
-       ) AS unresolved`,
-      [params.attemptId],
-    );
-    return result.rows[0]?.unresolved ?? true;
-  } catch {
-    return true;
-  }
-}
-
 async function startPhase(env: Env, params: WorkflowParams): Promise<void> {
   const pool = database(env);
   const result = await pool.query(
@@ -134,34 +121,14 @@ async function finishPhase(env: Env, params: WorkflowParams, result: AssessmentR
       params.phase === "assessment"
         ? `UPDATE jobs SET assessment_state = 'ready', assessment_finished_at = now(), assessment_result = $2::jsonb,
              error_code = NULL, stage = 'ready'
-           WHERE id = $1 AND assessment_state = 'running' RETURNING id`
+           WHERE id = $1 AND assessment_state = 'running' AND expires_at > clock_timestamp() RETURNING id`
         : `UPDATE jobs SET brief_state = 'ready', brief_finished_at = now(), brief_result = $2::jsonb,
              error_code = NULL, stage = 'ready'
-           WHERE id = $1 AND brief_state = 'running' RETURNING id`,
+           WHERE id = $1 AND brief_state = 'running' AND expires_at > clock_timestamp() RETURNING id`,
       [params.jobId, JSON.stringify(result)],
     );
     if (!updated.rowCount) throw new Error("PHASE_FINISH_STATE_INVALID");
     await client.query("UPDATE workflow_control SET active_attempt_id = NULL, updated_at = now() WHERE singleton AND active_attempt_id = $1", [params.attemptId]);
-  });
-}
-
-async function finishFailure(env: Env, params: WorkflowParams, code: string, uncertain: boolean): Promise<void> {
-  const pool = database(env);
-  const state = uncertain ? "reconciliation_required" : "failed";
-  await transaction(pool, async (client) => {
-    await client.query(
-      params.phase === "assessment"
-        ? `UPDATE jobs SET assessment_state = $3, assessment_finished_at = now(), error_code = $4, stage = $3
-           WHERE id = $1 AND assessment_state IN ('queued', 'running')
-             AND EXISTS (SELECT 1 FROM workflow_control WHERE singleton AND active_attempt_id = $2)`
-        : `UPDATE jobs SET brief_state = $3, brief_finished_at = now(), error_code = $4, stage = $3
-           WHERE id = $1 AND brief_state IN ('queued', 'running')
-             AND EXISTS (SELECT 1 FROM workflow_control WHERE singleton AND active_attempt_id = $2)`,
-      [params.jobId, params.attemptId, state, code],
-    );
-    if (!uncertain) {
-      await client.query("UPDATE workflow_control SET active_attempt_id = NULL, updated_at = now() WHERE singleton AND active_attempt_id = $1", [params.attemptId]);
-    }
   });
 }
 
@@ -484,7 +451,7 @@ async function checkedAssessmentPhase(
       } else {
         const targets = reviewPrompt.reviewTargets!;
         const partition = assessmentReviewTargetPartition(draft, targets);
-        const reviewContext = modelCorpus(corpus);
+        const reviewContext = modelCorpus(corpus, assessmentPassageIds(corpus));
         const caseReviewPrompts = draft.cases.map((caseItem, index) => {
           const caseContext = reviewContext.find((item) => item.caseId === caseItem.caseId);
           if (!caseContext) throw new Error("ASSESSMENT_REVIEW_COMPOSITION_INVALID");
@@ -740,18 +707,14 @@ export class MemoryBankWorkflow extends WorkflowEntrypoint<Env, WorkflowParams |
         try { await publishPendingOutbox(this.env); } catch {}
       }
     } catch (error) {
-      const reportedFailure = failureCode(error);
-      const failure = reportedFailure.uncertain || await hasUnresolvedDispatch(this.env, params)
-        ? { ...reportedFailure, uncertain: true }
-        : reportedFailure;
+      const failure = failureCode(error);
       try {
-        await finishFailure(this.env, params, failure.code, failure.uncertain);
+        await failActivePhase(this.env, params, failure.code, failure.uncertain);
       } catch {
         console.error("Memory Bank workflow status could not be committed.");
         throw new Error("WORKFLOW_STATUS_COMMIT_FAILED");
       }
       try { await publishPendingOutbox(this.env); } catch {}
-      if (failure.uncertain) return;
     }
   }
 }

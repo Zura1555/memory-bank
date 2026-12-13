@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import type { Env, QueueMessage } from "./env.ts";
 import { database } from "./db.ts";
+import { failActivePhase } from "./jobs.ts";
 
 interface PendingOutbox {
   id: string;
@@ -47,18 +48,51 @@ export async function publishPending(pool: Pick<Pool, "query">, send: (message: 
   }
 }
 
+async function ensureWorkflow(env: Env, params: QueueMessage): Promise<WorkflowInstance> {
+  try {
+    return await env.WORKFLOW.create({
+      id: params.workflowId,
+      params,
+      retention: { successRetention: "7 days", errorRetention: "7 days" },
+    });
+  } catch {
+    // A duplicate or an ambiguous create must resolve to the same instance.
+    return env.WORKFLOW.get(params.workflowId);
+  }
+}
+
+export async function recoverActiveWorkflow(env: Env): Promise<void> {
+  const pool = database(env);
+  const result = await pool.query<PendingOutbox & { phase_state: string; expired: boolean }>(
+    `SELECT o.id, r.job_id, r.phase, o.workflow_id, r.id AS attempt_id,
+       CASE r.phase WHEN 'assessment' THEN j.assessment_state ELSE j.brief_state END AS phase_state,
+       j.expires_at <= clock_timestamp() AS expired
+     FROM workflow_control c JOIN phase_reservations r ON r.id = c.active_attempt_id
+     JOIN jobs j ON j.id = r.job_id
+     JOIN job_outbox o ON o.job_id = r.job_id AND o.phase = r.phase AND o.attempt_no = r.attempt_no
+     WHERE c.singleton AND c.updated_at <= clock_timestamp() - interval '5 minutes'`,
+  );
+  const row = result.rows[0];
+  if (!row || (row.phase_state !== "queued" && row.phase_state !== "running")) return;
+  const params: QueueMessage = { jobId: row.job_id, phase: row.phase, attemptId: row.attempt_id, workflowId: row.workflow_id };
+  if (row.expired) {
+    await failActivePhase(env, params, "JOB_EXPIRED");
+    return;
+  }
+  // Redrive a lost handoff using the same ID. Never recreate an instance after it started.
+  const instance = row.phase_state === "queued"
+    ? await ensureWorkflow(env, params)
+    : await env.WORKFLOW.get(params.workflowId);
+  const { status } = await instance.status();
+  if (status === "complete" || status === "errored" || status === "terminated") {
+    await failActivePhase(env, params, "WORKFLOW_INTERRUPTED");
+  }
+}
+
 export async function consumeQueue(batch: MessageBatch<QueueMessage>, env: Env): Promise<void> {
   for (const message of batch.messages) {
     try {
-      try {
-        await env.WORKFLOW.create({
-          id: message.body.workflowId,
-          params: message.body,
-          retention: { successRetention: "7 days", errorRetention: "7 days" },
-        });
-      } catch {
-        await env.WORKFLOW.get(message.body.workflowId);
-      }
+      await ensureWorkflow(env, message.body);
       message.ack();
     } catch {
       message.retry();

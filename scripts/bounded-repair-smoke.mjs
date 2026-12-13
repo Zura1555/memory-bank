@@ -811,20 +811,11 @@ async function main() {
     await writeScenarioEvidence(sourceFactReject, sourceReceipt, sourceResult.assessmentState);
     await settleKnownPhase(sourceReceipt, 'assessment');
 
-    // Exhausted extra headroom rejects the claim without releasing the admitted phase's original hold.
-    const noReserve = makeScenario('insufficient-repair-reserve', { invalidCheckpoint: true, initialCredit: 600_000 });
-    const noReserveReceipt = await createJob(noReserve);
-    const noReserveFailed = await waitState(noReserveReceipt, 'assessment', 'failed');
-    assert.deepEqual((await phaseRows(noReserveReceipt.jobId, 'assessment')).map((item) => Number(item.call_index)), [1]);
-    assert.equal((await repairRows(noReserveReceipt.jobId)).length, 0);
-    const beforeNoReserveSettlement = await operatorStatus();
-    assert.equal(beforeNoReserveSettlement.campaign.heldMicroUsd, 600_000, 'ORIGINAL_HOLD_RELEASED_ON_CREDIT_EXHAUSTION');
-    const noReserveReservation = (await reservationRows(noReserveReceipt.jobId))[0];
-    assert.equal(noReserveReservation.amount_micro_usd, '600000');
-    await saveJson(out, 'insufficient-repair-reserve-ledger-before.json', beforeNoReserveSettlement);
-    await writeScenarioEvidence(noReserve, noReserveReceipt, noReserveFailed.assessmentState);
-    await settleKnownPhase(noReserveReceipt, 'assessment');
-    await saveJson(out, 'insufficient-repair-reserve-ledger-after.json', await operatorStatus());
+    // Recorded credit is accounting only: a repair still runs when the old headroom
+    // gate (600,000 recorded, 600,000 already held) would have refused it.
+    const noReserve = makeScenario('repair-beyond-recorded-credit', { invalidCheckpoint: true, initialCredit: 600_000 });
+    await runReadyFlow(noReserve, [1, 3, 4], [1, 2], 'assessment');
+    await saveJson(out, 'repair-beyond-recorded-credit-ledger.json', await operatorStatus());
 
     // Corpus completeness is a precondition, not an editable source-fact gap.
     const unavailable = makeScenario('unavailable-corpus-not-repaired', { invalidCheckpoint: true });

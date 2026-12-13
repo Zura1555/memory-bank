@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 import type { AssessmentResult, BriefResult, JobView, PhaseState, JobStage, Selection } from "../shared/protocol.ts";
-import type { Env } from "./env.ts";
-import { database } from "./db.ts";
+import type { Env, WorkflowParams } from "./env.ts";
+import { database, transaction } from "./db.ts";
 import { capabilityHash } from "./auth.ts";
 import { HttpFailure } from "./errors.ts";
 import { EvidenceUnavailable, loadCorpus } from "./corpus.ts";
@@ -27,6 +27,36 @@ export interface JobRecord {
   brief_queued_at: Date | null;
   brief_processing_started_at: Date | null;
   brief_finished_at: Date | null;
+}
+
+export async function failActivePhase(env: Env, params: WorkflowParams, code: string, uncertain = false): Promise<void> {
+  await transaction(database(env), async (client) => {
+    const control = await client.query<{ active_attempt_id: string | null }>(
+      "SELECT active_attempt_id FROM workflow_control WHERE singleton FOR UPDATE",
+    );
+    if (control.rows[0]?.active_attempt_id !== params.attemptId) return;
+    if (!uncertain) {
+      const result = await client.query<{ unresolved: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM model_attempts WHERE reservation_id = $1
+           AND state IN ('prepared', 'dispatching', 'uncertain')) AS unresolved`,
+        [params.attemptId],
+      );
+      uncertain = result.rows[0].unresolved;
+      if (uncertain) code = "MODEL_DISPATCH_UNCERTAIN";
+    }
+    const state = uncertain ? "reconciliation_required" : "failed";
+    const updated = await client.query(
+      params.phase === "assessment"
+        ? `UPDATE jobs SET assessment_state = $2, assessment_finished_at = now(), error_code = $3, stage = $2
+           WHERE id = $1 AND assessment_state IN ('queued', 'running')`
+        : `UPDATE jobs SET brief_state = $2, brief_finished_at = now(), error_code = $3, stage = $2
+           WHERE id = $1 AND brief_state IN ('queued', 'running')`,
+      [params.jobId, state, code],
+    );
+    if (updated.rowCount && !uncertain) {
+      await client.query("UPDATE workflow_control SET active_attempt_id = NULL, updated_at = now() WHERE singleton");
+    }
+  });
 }
 
 export async function ownedJob(pool: Pool, jobId: string, hash: Buffer): Promise<JobRecord> {
@@ -78,6 +108,7 @@ export function jobView(job: JobRecord, now = Date.now()): JobView {
     PHASE_SPEND_EXHAUSTED: "The reserved spend for this phase is exhausted. No additional model call was made.",
     MODEL_DISPATCH_UNCERTAIN: "The model dispatch outcome is uncertain. Operator reconciliation is required; no automatic retry was made.",
     MODEL_USAGE_UNAVAILABLE: "Reported model cost is unavailable. Operator reconciliation is required; no additional repair call was made.",
+    WORKFLOW_INTERRUPTED: "The workflow stopped before it saved a checked result. No automatic model retry was made.",
     INTERNAL_FAILURE: "The requested stage failed. No unchecked output is shown.",
   } as Record<string, string>)[job.error_code] ?? "The requested stage failed. No unchecked output is shown." : undefined;
   return {

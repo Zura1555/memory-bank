@@ -184,12 +184,13 @@ async function beginAttempt(
       || (isRepairReviewIndex(callIndex, scheme) && stage !== scheme.reviewStage)) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
-    const control = await client.query<{ active_attempt_id: string | null }>(
-      "SELECT active_attempt_id FROM workflow_control WHERE singleton FOR UPDATE",
-    );
-    if (control.rows[0]?.active_attempt_id !== params.attemptId) {
-      throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
-    }
+  }
+  // Serialize new dispatches against failure recovery and operator settlement.
+  const control = await client.query<{ active_attempt_id: string | null }>(
+    "SELECT active_attempt_id FROM workflow_control WHERE singleton FOR UPDATE",
+  );
+  if (repair && control.rows[0]?.active_attempt_id !== params.attemptId) {
+    throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
   }
   const reservation = await client.query<{ id: string; amount_micro_usd: string }>(
     `SELECT id, amount_micro_usd FROM phase_reservations
@@ -237,19 +238,17 @@ async function beginAttempt(
     }
     throw new ReconciliationRequired(attempt.id);
   }
+  if (!repair) {
+    if (control.rows[0]?.active_attempt_id !== params.attemptId) throw new ModelCallError("PHASE_NOT_ACTIVE", null, false);
+    const active = await client.query(
+      `SELECT id FROM jobs WHERE id = $1 AND expires_at > clock_timestamp() AND
+         CASE $2 WHEN 'assessment' THEN assessment_state ELSE brief_state END = 'running' FOR UPDATE`,
+      [params.jobId, params.phase],
+    );
+    if (!active.rowCount) throw new ModelCallError("PHASE_NOT_ACTIVE", null, false);
+  }
   const config = modelConfig(env);
   const profileHash = modelProfileHash(config);
-  if (!repair) {
-    const spent = await client.query<{ state: string; usage: unknown }>(
-      "SELECT state, usage FROM model_attempts WHERE reservation_id = $1",
-      [params.attemptId],
-    );
-    const phaseSpend = spent.rows.filter((item) => item.state === "complete" || item.state === "invalid")
-      .reduce((total, item) => total + (knownCostMicroUsd(item.usage) ?? 0), 0);
-    if (!Number.isSafeInteger(phaseSpend) || phaseSpend >= Number(reservation.rows[0].amount_micro_usd)) {
-      throw new ModelCallError("PHASE_SPEND_EXHAUSTED", null, false);
-    }
-  }
   if (repair) {
     const attempts = await client.query<{
       id: string;
@@ -290,11 +289,6 @@ async function beginAttempt(
       || repairDraft.requested_model !== config.model || repairDraft.model_profile_sha256 !== profileHash
       || knownCostMicroUsd(repairDraft.usage) === null)) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
-    }
-    const phaseSpend = previous.filter((item) => item.reservation_id === params.attemptId)
-      .reduce((total, item) => total + knownCostMicroUsd(item.usage)!, 0);
-    if (!Number.isSafeInteger(phaseSpend) || phaseSpend >= Number(reservation.rows[0].amount_micro_usd)) {
-      throw new ModelCallError("PHASE_SPEND_EXHAUSTED", null, false);
     }
   }
   const id = randomUUID();

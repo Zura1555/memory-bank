@@ -607,6 +607,11 @@ test("all four production stages emit strict provider-subset schemas without wea
     assert.ok(apiWork.decision.checks.every((check) => check.sourceRefs.every((ref) => ref.caseId === first.caseId && ref.artifactId === firstArtifact.artifactId)));
     assert.ok(handoverWork.decision.checks.every((check) => check.sourceRefs.every((ref) => ref.caseId === first.caseId && ref.artifactId === first.artifacts[1].artifactId)));
     const reviewPrompt = assessmentReviewPrompt(request, corpus, draft);
+    // The reviewer must read the same labels its schema lets it cite.
+    const reviewData = reviewPrompt.untrustedData as { historicalContext: { corpus: { artifacts: { versions: { passages: { passageId: string }[] }[] }[] }[]; reviewTargets: object } };
+    const suppliedLabels = reviewData.historicalContext.corpus.flatMap((item) => item.artifacts.flatMap((artifact) => artifact.versions.flatMap((version) => version.passages.map((passage) => passage.passageId))));
+    assert.deepEqual(suppliedLabels.sort(), Object.keys(reviewPrompt.reviewTargets!.sourceRefs!).sort());
+    assert.equal("sourceRefs" in JSON.parse(JSON.stringify(reviewData.historicalContext.reviewTargets)), false);
     assert.ok(reviewPrompt.reviewTargets!.claimIds.includes(operationClaimId));
     assert.ok(reviewPrompt.reviewTargets!.artifacts![0].claimIds.history.includes(operationClaimId));
     const requestRoles = Object.fromEntries(spans.map((span, index) => [span.spanId, index === 2

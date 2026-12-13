@@ -376,7 +376,7 @@ ${ASSESSMENT_REVIEW_DISPOSITION_RULES}
 
 ${ASSESSMENT_REVIEW_GAP_RULES}
 ${ASSESSMENT_REVIEW_VERDICT_RULES}`,
-      { request, corpus: modelCorpus(corpus), completeAssessmentDraft: compactReferences(draft, corpus), reviewTargets, operationReviewSets },
+      { request, corpus: modelCorpus(corpus, assessmentPassageIds(corpus)), completeAssessmentDraft: compactReferences(draft, corpus), reviewTargets: { ...reviewTargets, sourceRefs: undefined }, operationReviewSets },
     ),
     reviewTargets,
   };
@@ -447,7 +447,7 @@ ${ASSESSMENT_REVIEW_BINDING_RULES}
 
 ${ASSESSMENT_REVIEW_DISPOSITION_RULES}
 
-${ASSESSMENT_REVIEW_VERDICT_RULES}`, { request, case: caseContext, caseDraft: compactReferences(slice, corpus), reviewTargets: caseTargets, operationReviewSets: operationReviewSets.filter((set) => set.caseId === caseId) });
+${ASSESSMENT_REVIEW_VERDICT_RULES}`, { request, case: caseContext, caseDraft: compactReferences(slice, corpus), reviewTargets: { ...caseTargets, sourceRefs: undefined }, operationReviewSets: operationReviewSets.filter((set) => set.caseId === caseId) });
   return { ...prompt, reviewTargets: caseTargets, responseSchema: assessmentCaseReviewSchemaFor(caseTargets, request) };
 }
 
@@ -479,7 +479,7 @@ ${ASSESSMENT_REVIEW_JUDGMENT_RULES}
 
 ${ASSESSMENT_REVIEW_EVIDENCE_RULES}
 
-${ASSESSMENT_REVIEW_GAP_RULES}`, { request, corpus: modelCorpus(corpus), completeAssessmentDraft: compactReferences(draft, corpus), reviewTargets: synthesisTargets, operationReviewSets });
+${ASSESSMENT_REVIEW_GAP_RULES}`, { request, corpus: modelCorpus(corpus, assessmentPassageIds(corpus)), completeAssessmentDraft: compactReferences(draft, corpus), reviewTargets: { ...synthesisTargets, sourceRefs: undefined }, operationReviewSets });
   return { ...prompt, reviewTargets: synthesisTargets, responseSchema: assessmentSynthesisReviewSchemaFor(synthesisTargets, request) };
 }
 
@@ -536,7 +536,7 @@ const BRIEF_REVIEW_CLAIM_RULES = `Then review ONLY the claims encoded in complet
 
 export function briefReviewPrompt(request: string, selected: Selection[], corpus: CorpusSnapshot, assessment: AssessmentResult, draft: BriefDraft): StagePrompt {
   const selectedCases = new Set(selected.map((item) => item.caseId));
-  const context = modelCorpus(corpus).filter((item) => selectedCases.has(item.caseId));
+  const context = modelCorpus(corpus, assessmentPassageIds(corpus)).filter((item) => selectedCases.has(item.caseId));
   const reviewTargets: ReviewTargets = { claimIds: draft.claims.map((claim) => claim.claimId), selections: selected };
   return {
     ...stagePrompt(
@@ -564,7 +564,7 @@ export function briefItemReviewPrompt(
   claimIds: string[],
 ): StagePrompt {
   const selectedCases = new Set(chunk.map((item) => item.caseId));
-  const context = modelCorpus(corpus).filter((item) => selectedCases.has(item.caseId));
+  const context = modelCorpus(corpus, assessmentPassageIds(corpus)).filter((item) => selectedCases.has(item.caseId));
   const keys = new Set(chunk.map((item) => `${item.caseId}/${item.artifactId}/${item.versionId}`));
   const draftSlice = {
     reuse: draft.reuse.filter((item) => keys.has(`${item.caseId}/${item.artifactId}/${item.versionId}`)),
@@ -596,7 +596,7 @@ export function briefSynthesisReviewPrompt(
   assessment: AssessmentResult,
   draft: BriefDraft,
 ): StagePrompt {
-  const context = modelCorpus(corpus);
+  const context = modelCorpus(corpus, assessmentPassageIds(corpus));
   const reviewTargets: ReviewTargets = { claimIds: draft.claims.map((claim) => claim.claimId), selections: selected };
   const prompt = stagePrompt(
     `Stage: independently classify the unchanged request's spans for the selected brief. ${BRIEF_REVIEW_ROLE_RULES}

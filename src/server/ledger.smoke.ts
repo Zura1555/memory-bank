@@ -15,6 +15,7 @@ import { startBrief } from "./admission.ts";
 import type { Selection } from "../shared/protocol.ts";
 import { expireJobContent } from "./retention.ts";
 import { schemaRepairPlan, type RepairPlan } from "./repair.ts";
+import { recoverActiveWorkflow } from "./outbox.ts";
 
 // Never reads .dev.vars, accepts a target database, or uses an existing Compose project.
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -165,15 +166,47 @@ try {
         { held_micro_usd: "0", reconciled_spend_micro_usd: "0", admission_enabled: false });
     }
     console.log("Both reconciliation phases preserved the sibling phase and bound SQL-like notes as data; replay was idempotent.");
+    for (const withDispatch of [false, true]) {
+      const job = randomUUID();
+      const reservation = randomUUID();
+      const workflowId = `${job}-assessment-1`;
+      await pool.query(`INSERT INTO jobs (id, request_text, corpus_version, corpus_sha256, assessment_state, stage, expires_at)
+        VALUES ($1, 'Synthetic interrupted workflow', 'ledger-smoke', repeat('a', 64), 'running', 'drafting', now() + interval '1 day')`, [job]);
+      await pool.query("INSERT INTO phase_reservations (id, job_id, phase, attempt_no, amount_micro_usd) VALUES ($1, $2, 'assessment', 1, 600000)", [reservation, job]);
+      await pool.query("UPDATE campaign_budget SET held_micro_usd = 600000 WHERE singleton");
+      await pool.query("INSERT INTO job_outbox (id, job_id, phase, attempt_no, workflow_id, published_at) VALUES (gen_random_uuid(), $1, 'assessment', 1, $2, now())", [job, workflowId]);
+      await pool.query("UPDATE workflow_control SET active_attempt_id = $1, updated_at = now() - interval '6 minutes' WHERE singleton", [reservation]);
+      if (withDispatch) await pool.query(`INSERT INTO model_attempts (id, reservation_id, job_id, phase, call_index, state, requested_model, dispatched_at)
+        VALUES (gen_random_uuid(), $1, $2, 'assessment', 1, 'dispatching', 'synthetic-model', now() - interval '6 minutes')`, [reservation, job]);
+      const env = {
+        APP_ENV: "development", LOCAL_DATABASE_URL: connectionString,
+        WORKFLOW: { get: async (id: string) => {
+          assert.equal(id, workflowId);
+          return { status: async () => ({ status: "terminated" }) };
+        } },
+      } as Env;
+      await recoverActiveWorkflow(env);
+      await recoverActiveWorkflow(env);
+      const phase = (await pool.query("SELECT assessment_state, error_code FROM jobs WHERE id = $1", [job])).rows[0];
+      assert.deepEqual(phase, withDispatch
+        ? { assessment_state: "reconciliation_required", error_code: "MODEL_DISPATCH_UNCERTAIN" }
+        : { assessment_state: "failed", error_code: "WORKFLOW_INTERRUPTED" });
+      assert.equal((await pool.query("SELECT active_attempt_id FROM workflow_control")).rows[0].active_attempt_id, withDispatch ? reservation : null);
+      assert.equal((await pool.query("SELECT held_micro_usd FROM campaign_budget")).rows[0].held_micro_usd, "600000");
+      if (!withDispatch) await assert.rejects(runPaidStage(env, { jobId: job, attemptId: reservation, phase: "assessment", workflowId },
+        1, "assessment_draft", { instructions: "No dispatch permitted", untrustedData: {} }), { code: "PHASE_NOT_ACTIVE" });
+      await reconcileReservation(env, { reservationId: reservation, actualMicroUsd: 0, note: "Synthetic interruption smoke", confirmAbandonedDispatch: withDispatch });
+    }
+    console.log("Terminal workflow recovery retained accounting, rejected late dispatch, and preserved uncertain ownership for reconciliation.");
     // Synthetic state only: no historical IDs, provider charges, credentials, or paid jobs.
     await transaction(pool, async (client) => {
       await client.query(`UPDATE campaign_budget SET available_credit_micro_usd = 4000000, held_micro_usd = 1200000,
         reconciled_spend_micro_usd = 12345 WHERE singleton`);
       await client.query(
         `INSERT INTO jobs (id, request_text, corpus_version, corpus_sha256, stage, assessment_state, expires_at) VALUES
-          ($1, 'Synthetic restart smoke', 'ledger-smoke', repeat('a', 64), 'reconciliation_required', 'reconciliation_required', now() + interval '1 day'),
+          ($1, 'Synthetic restart smoke', 'ledger-smoke', repeat('a', 64), 'drafting', 'running', now() + interval '1 day'),
           ($2, 'Synthetic settled smoke', 'ledger-smoke', repeat('a', 64), 'failed', 'failed', now() + interval '1 day'),
-          ($3, 'Synthetic incomplete output smoke', 'ledger-smoke', repeat('a', 64), 'reconciliation_required', 'reconciliation_required', now() + interval '1 day')`,
+          ($3, 'Synthetic incomplete output smoke', 'ledger-smoke', repeat('a', 64), 'drafting', 'running', now() + interval '1 day')`,
         [jobId, settledJobId, outputJobId],
       );
       await client.query(
@@ -234,6 +267,7 @@ try {
         .filter(([key]) => key in diagnostic)), diagnostic,
     );
     assert.ok(!JSON.stringify(status).includes("PRIVATE_SYNTHETIC_TRANSPORT_DETAIL"));
+    await pool.query("UPDATE workflow_control SET active_attempt_id = $1 WHERE singleton", [outputReservationId]);
     await assert.rejects(runPaidStage({
       APP_ENV: "development", LOCAL_DATABASE_URL: connectionString, OPENROUTER_API_KEY: "synthetic-only",
     } as Env, {
