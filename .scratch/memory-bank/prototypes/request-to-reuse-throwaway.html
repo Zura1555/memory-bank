@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Bank — throwaway interaction walkthrough</title>
+<style>
+:root{font-family:system-ui,sans-serif;color:#17252b;background:#f4f6f6;line-height:1.5}body{max-width:1120px;margin:auto;padding:24px}h1,h2,h3{line-height:1.2}section,article{background:white;border:1px solid #cdd8db;border-radius:8px;padding:18px;margin:16px 0}article{margin:12px 0}button,select,textarea{font:inherit}button{padding:8px 12px;margin:4px;border:1px solid #57777e;border-radius:4px;background:#fff;color:#143f49;cursor:pointer}button:hover,button[aria-selected="true"]{background:#e4f1f3}button:focus-visible,a:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #087e95;outline-offset:3px}button:disabled{opacity:.5;cursor:default}label{display:block;margin:10px 0}textarea{display:block;width:100%;box-sizing:border-box;padding:8px;min-height:70px}select{padding:6px;max-width:100%}.notice,.warning{padding:12px;border-left:5px solid #087e95;background:#edf6f7}.warning{border-color:#9e5c16;background:#fff4e6}.fact,.inference,.advice{display:block;padding:8px;margin:8px 0;border-left:4px solid #315a65}.inference{border-left-style:dashed;background:#f1f5f5}.advice{border-left-style:double;border-left-width:6px;background:#f3f5f6}.muted{color:#52616a;font-size:.93rem}.row{display:flex;flex-wrap:wrap;gap:10px}.row>div{flex:1;min-width:240px}dt{font-weight:650}dd{margin:0 0 8px}table{border-collapse:collapse;width:100%;font-size:.93rem}th,td{text-align:left;border-bottom:1px solid #dbe2e4;padding:8px;vertical-align:top}blockquote{margin:12px 0;padding:12px;border-left:3px solid #607c85;background:#f2f5f6;white-space:pre-wrap}#change{font-weight:650}small{display:block}summary{cursor:pointer}nav{display:flex;flex-wrap:wrap}code{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header>
+<h1>From a client request to a checked reuse brief</h1>
+<p class="notice"><strong>Throwaway planning prototype — not the application.</strong> Open this file directly; no installation, server, network calls, extraction, or AI service. All state is in memory and resets on reload.</p>
+<p><strong>Question:</strong> Can a delivery lead see why particular past work is useful, inspect its evidence, select work across cases, and understand why a blocker or missing correction still prevents a recommendation?</p>
+<p class="muted">Every request, quotation, date, work item, outcome, and citation below is a <strong>fictional, non-corpus interaction fixture</strong>. Eight numbered slots simulate all-case consideration; these are not the agreed eight histories, proof requests, held-out requests, or evaluation keys. Checks and service transitions are manual simulations, not measured capabilities. Human reaction is still required.</p>
+</header>
+<section aria-labelledby="state-heading">
+<h2 id="state-heading">Current decision state</h2>
+<p id="change" role="status" aria-live="polite"></p>
+<div id="state"></div>
+</section>
+<section>
+<h2>Free play: enter a client request</h2>
+<form id="request-form">
+<label for="request">Client request notes (fictional; text is retained, not interpreted by a model)</label>
+<textarea id="request">Prepare a CSV onboarding import and scoped access handover. Confirm how to treat repeated external IDs.</textarea>
+<label for="scope">Structured fixture constraint</label>
+<select id="scope"><option value="batch">A bounded CSV batch import with scoped access</option><option value="continuous">Continuous zero-downtime migration (no supporting fixture precedent)</option></select>
+<label for="policy">Decisive request fact: treatment of repeated external IDs</label>
+<select id="policy"><option value="unknown">Not supplied</option><option value="ambiguous">Ambiguous: “IDs should be okay”</option><option value="unique">Client confirms IDs are unique; reject duplicates</option><option value="merge">Client requires merging duplicate IDs</option></select>
+<p class="muted">This fixture's field mapping supports only unique IDs with duplicate rejection. It does not establish compatibility with merging duplicates. Other independently supported work can remain useful.</p>
+<button type="submit">Submit / change request</button>
+</form>
+<div id="actions"></div>
+</section>
+<section>
+<h2>Guided walkthroughs</h2>
+<p>Choose a tab to reset to a known starting point. Press each numbered step; every step changes real in-memory state. Free play remains available.</p>
+<nav id="tabs" role="tablist" aria-label="Interaction scenarios"></nav>
+<div id="walkthrough" role="tabpanel" tabindex="0"></div>
+</section>
+<section>
+<h2>All-case consideration, then checked leads</h2>
+<div id="coverage"></div>
+<div id="leads"></div>
+<div id="contrasts"></div>
+</section>
+<section>
+<h2>Inspect a source passage / original work</h2>
+<div id="source"></div>
+</section>
+<section>
+<h2>Selected work keeps its provenance</h2>
+<div id="selection"></div>
+<button data-action="brief">Draft brief from selected work (simulation)</button>
+<button data-action="briefReferences">Check brief references (simulation)</button>
+<button data-action="briefReview">Run separate brief support review (simulation)</button>
+<div id="brief"></div>
+</section>
+<footer><p class="muted">Source text is rendered inertly. No source command executes. Review checks reduce unchecked claims; they do not guarantee truth, completeness, compatibility, or safe execution. Combining useful artifacts does not establish that their combination worked. The delivery lead makes the final decision.</p></footer>
+<script>
+// Pure fixture/state module: no DOM, storage, network, production services, or evaluation keys.
+const sources = {
+ mapping:{slot:1,title:'Illustrative field mapping',version:'demo-v1',date:'fictional 2025-03-04',location:'CSV row 2; columns source_field, target_field, rule; headers retained',quote:'source_field,target_field,rule\nexternal_id,client_id,unique; reject duplicate IDs',meaning:'This mapping records unique external IDs and duplicate rejection, not duplicate merging.'},
+ outcome:{slot:1,title:'Illustrative batch observation',version:'demo-v1',date:'fictional 2025-03-06',location:'Plain-text lines 1–2',quote:'An 8,000-row batch completed with the recorded field mapping. Duplicate rows were rejected.',meaning:'A past batch completed at the recorded scope. This does not establish new-client success or success at a larger volume.'},
+ access:{slot:2,title:'Illustrative restricted-access checklist',version:'demo-v2',date:'fictional 2025-04-09',location:'DOCX-shaped fixture: Access section, paragraph 3; correction comment retained as text',quote:'Use the scoped importer role. Correction comment: this replaces the earlier broad-administrator step for importer setup only.',meaning:'The explicit correction supersedes the broad-administrator importer step only; it does not establish an observed successful access rollout.'},
+ oldAccess:{slot:2,title:'Illustrative earlier access attempt',version:'demo-v1',date:'fictional 2025-04-02',location:'Markdown lines 4–5',quote:'Attempted setup: give the importer broad administrator access.',meaning:'An earlier attempted approach, not current advice. The scoped correction remains separate and inspectable.'},
+ handover:{slot:3,title:'Illustrative recovery exercise plan',version:'demo-v1',date:'unknown; import time is not a source date',location:'Text-PDF-shaped fixture: page 1, passage 2',quote:'Name a recovery owner and schedule a recovery exercise. Outcome: not recorded.',meaning:'The source records a planned exercise. It does not establish that recovery was tested or succeeded.'},
+ polling:{slot:4,title:'Illustrative integration scope',version:'demo-v1',date:'fictional 2025-05-01',location:'Markdown lines 1–2',quote:'This example polls the single-record API. The API has no bulk asynchronous operation.',meaning:'The polling example cannot be reused unchanged for a required bulk asynchronous operation.'},
+ batchScope:{slot:1,title:'Illustrative batch boundary',version:'demo-v1',date:'fictional 2025-03-04',location:'Plain-text lines 3–4',quote:'The procedure imports a bounded batch during a maintenance window. Continuous zero-downtime migration is outside this procedure.',meaning:'The batch procedure does not support a continuous zero-downtime migration recommendation.'}
+};
+const work = {
+ mapping:{slot:1,title:'Field mapping',citations:['mapping','outcome'],premise:'Unique IDs are mapped to client IDs; an 8,000-row batch completed with duplicate rejection.',inference:'Relevant compatibility depends on the new client confirming unique IDs and duplicate rejection.',recommendation:'Use the mapping unchanged only for the supported ID rule; verify volume and destination field semantics.',outcome:'Recorded batch completion; limited to the fixture scope.'},
+ access:{slot:2,title:'Restricted-access checklist',citations:['access','oldAccess'],premise:'A scoped importer role explicitly replaces the earlier broad-administrator importer step.',inference:'The scoped role is compatible with the fixture request’s restricted-access requirement.',recommendation:'Reuse the scoped importer checklist; verify the role exists in the new target and who authorizes it.',outcome:'Successful rollout is not recorded.'},
+ handover:{slot:3,title:'Recovery exercise planning checklist',citations:['handover'],premise:'A recovery owner and an exercise were planned; the outcome is not recorded.',inference:'This is starting material for planning, not demonstrated recovery readiness.',recommendation:'Adapt owner names and exercise scheduling; require an observed exercise result before relying on recovery readiness.',outcome:'Unknown; planned testing is not completed testing.'}
+};
+function initial(){return {request:'Prepare a CSV onboarding import and scoped access handover. Confirm how to treat repeated external IDs.',scope:'batch',policy:'unknown',assessment:'idle',brief:'idle',selected:[],source:'mapping',quoteOK:true,correctionOK:true,original:'demo',supportOK:true,briefSupportOK:true,message:'Enter a request or start a guided walkthrough. No assessment has run.'};}
+function evidenceProblem(s,id){
+ if(id==='mapping'&&!s.quoteOK)return 'Quotation/reference mismatch: the affected source-backed comparison is withheld.';
+ if(id==='access'&&!s.correctionOK)return 'Extraction incomplete: the essential correction comment was lost. Exclude the entire corrected artifact; do not revive old broad-admin advice.';
+ if(s.original!=='demo'&&id==='mapping')return s.original==='missing'?'No retained original in this demonstration. A passage alone cannot satisfy the original-access gate.':'Original access failed for the mapping fixture; affected evidence is unavailable, not a negative match.';
+ if(id==='handover'&&!s.supportOK)return 'Separate assessment support review rejected the claim. Withhold the affected comparison; do not call it a mismatch.';
+ return '';
+}
+function selectionProblem(s,id){
+ if(s.assessment!=='ready')return 'A checked comparison is not currently available.';
+ if(s.scope==='continuous')return 'No useful implementation precedent for this requested approach; no invented migration brief.';
+ return evidenceProblem(s,id);
+}
+function unchangedProblem(s,id){
+ const unavailable=selectionProblem(s,id);if(unavailable)return unavailable;
+ if(id==='mapping'&&['unknown','ambiguous'].includes(s.policy))return 'Decisive request fact unresolved. Answer the targeted ID question before unchanged reuse.';
+ if(id==='mapping'&&s.policy==='merge')return 'Source-established reuse blocker: the mapping rejects duplicates; the request requires merging them. An adapt label cannot invent a merge capability.';
+ if(id==='handover')return 'This is planning material with an unknown outcome, not an exercised recovery procedure.';
+ return '';
+}
+function invalidate(s,message){return {...s,assessment:'idle',brief:s.selected.length?'withheld':'idle',message};}
+function reduce(s,a){
+ switch(a.type){
+ case 'reset':return initial();
+ case 'request':return {...initial(),request:a.request||initial().request,scope:a.scope||'batch',policy:a.policy||'unknown',message:'Request changed. Previous assessment, selection, and brief cleared; nothing remains checked for the changed request.'};
+ case 'clarify':return invalidate({...s,policy:a.policy||'unique'},'Client clarification recorded. Reassess; no assumption silently fills the request.');
+ case 'assess':if(!s.request.trim())return {...s,message:'Enter a client request before consideration.'};return {...s,assessment:'loading',brief:s.selected.length?'withheld':'idle',message:'Considering all eight placeholder slots. Nothing is shortlisted during this loading simulation.'};
+ case 'assessmentReferences':if(s.assessment!=='loading')return {...s,message:'Begin all-case consideration first.'};return {...s,assessment:'review',message:'Application reference-check simulation finished for all eight slots. Failed evidence stays identified. A separate support-review stage is still required.'};
+ case 'assessmentReview':if(s.assessment!=='review')return {...s,message:'Complete assessment reference checks before the separate support review.'};return {...s,assessment:'ready',message:'Separate assessment support-review simulation finished. Display only supported fixture comparisons; any evidence/support failures make the result partial.'};
+ case 'serviceFailure':return {...s,assessment:'failed',brief:s.selected.length?'withheld':'idle',message:'Assessment service failure simulated. Checked conclusions are unavailable. Retry explicitly; this is not “no useful precedent”.'};
+ case 'quoteFailure':return invalidate({...s,quoteOK:false},'Quotation failure simulated for the mapping. A prior brief is withdrawn, and the affected comparison must be rechecked.');
+ case 'correctionLoss':return invalidate({...s,correctionOK:false},'Essential correction lost in extraction simulation. Old admin advice stays blocked. Selected items remain visible, but a dependent brief is withheld.');
+ case 'originalMissing':return invalidate({...s,original:'missing'},'Fixture original marked not retained. No fake original link is offered.');
+ case 'originalFailure':return invalidate({...s,original:'unavailable'},'Original-access failure simulated. The affected source cannot be used as checked evidence.');
+ case 'supportFailure':return invalidate({...s,supportOK:false},'Assessment support review will reject the recovery comparison; unrelated work can survive rechecking with partial status.');
+ case 'restore':return invalidate({...s,quoteOK:true,correctionOK:true,original:'demo',supportOK:true,briefSupportOK:true},'Fixture availability restored only in memory. Reassess explicitly; no previous brief is silently reinstated.');
+ case 'inspect':return {...s,source:a.id,message:'Inspecting a fictional source passage and its exact fixture version. No source instruction executes.'};
+ case 'select':{const reason=selectionProblem(s,a.id);if(reason)return {...s,message:'Selection blocked: '+reason};if(s.selected.includes(a.id))return {...s,message:'That particular work is already selected.'};return {...s,selected:[...s.selected,a.id],brief:'idle',message:'Particular work selected with its provenance. Selection does not authorize unchanged reuse or certify a cross-case combination.'};}
+ case 'remove':return {...s,selected:s.selected.filter(id=>id!==a.id),brief:'idle',message:'Work removed; previous brief invalidated. Other selected provenance is retained.'};
+ case 'tryUnchanged':{const reason=unchangedProblem(s,a.id);return {...s,message:reason?'Unchanged reuse blocked: '+reason:'Unchanged reuse is eligible for a checked brief, not automatic approval or guaranteed success.'};}
+ case 'tryOldAdmin':return {...s,message:'Selection blocked: earlier broad-admin importer work conflicts with required scoped access and is explicitly corrected. Selection and “adapt” cannot override this blocker.'};
+ case 'tryPolling':return {...s,message:'Selection blocked: requiring bulk asynchronous operations cannot be satisfied by a source that explicitly lacks them. No invented adaptation is supplied.'};
+ case 'brief':{const problems=s.selected.map(id=>selectionProblem(s,id)).filter(Boolean);if(!s.selected.length||problems.length)return {...s,brief:'withheld',message:'Brief blocked: '+(problems[0]||'Select particular checked work first.')};return {...s,brief:'drafting',message:'Brief draft hidden pending its own application checks and a separate model support-review simulation.'};}
+ case 'briefReferences':if(s.brief!=='drafting')return {...s,message:'Draft a brief from eligible selected work first.'};return {...s,brief:'review',message:'Brief reference-check simulation complete. Draft still hidden; assessment review is not a substitute for brief support review.'};
+ case 'briefReview':if(s.brief!=='review')return {...s,message:'Complete the brief reference stage first.'};return {...s,brief:s.briefSupportOK?'ready':'withheld',message:s.briefSupportOK?'Checked fixture brief is visible. Decisive unknowns and blockers remain prominent; no unchecked rewrite follows review.':'Brief support review rejected an essential premise. The dependent brief is withheld, not displayed with a disclaimer.'};
+ case 'briefSupportFailure':return {...s,briefSupportOK:false,brief:s.brief==='ready'?'withheld':s.brief,message:'Brief support rejection simulated; a ready brief is withdrawn. Independent checked leads are not automatically invalidated.'};
+ case 'briefServiceFailure':return {...s,brief:'failed',message:'Brief service failure simulated. Selection is retained; no fabricated brief replaces the failure. Retry drafting explicitly.'};
+ default:return s;
+ }
+}
+</script>
+<script>
+// Thin throwaway page shell. All displayed source text is escaped, never executed.
+let state=initial(),scenarioIndex=0,step=0;
+const esc=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const btn=(label,type,id)=>`<button data-action="${esc(type)}"${id?` data-id="${esc(id)}"`:''}>${esc(label)}</button>`;
+const cite=id=>btn('Inspect fictional passage: '+sources[id].title,'inspect',id);
+const finishAssessment=[['Check all assessment references',{type:'assessmentReferences'}],['Run separate assessment support review',{type:'assessmentReview'}]];
+const assessment=[['Consider all eight slots',{type:'assess'}],...finishAssessment];
+const finishBrief=[['Draft selected-work brief',{type:'brief'}],['Check brief references',{type:'briefReferences'}],['Run separate brief support review',{type:'briefReview'}]];
+const scenarios=[
+ {name:'Useful work',description:'Confirm a decisive request fact, inspect evidence and real generated fixture bytes, choose work across cases, then check a brief. Watch recorded success, inference, and advice stay separate.',steps:[['Submit a clarified batch request',{type:'request',policy:'unique'}],...assessment,['Inspect batch observation',{type:'inspect',id:'outcome'}],['Select field mapping',{type:'select',id:'mapping'}],['Select scoped checklist from another slot',{type:'select',id:'access'}],['Select recovery planning material',{type:'select',id:'handover'}],...finishBrief]},
+ {name:'Missing / ambiguous / blocked',description:'Conditional mapping can be selected as work to inspect, but unresolved facts prevent unchanged reuse. A stated duplicate-merging requirement is a blocker, not a reason to invent an adaptation.',steps:[['Submit ambiguous ID wording',{type:'request',policy:'ambiguous'}],...assessment,['Select conditional mapping',{type:'select',id:'mapping'}],['Try unchanged reuse — blocked',{type:'tryUnchanged',id:'mapping'}],...finishBrief,['Client confirms duplicate merging',{type:'clarify',policy:'merge'}],...assessment,['Try unchanged reuse — blocker remains',{type:'tryUnchanged',id:'mapping'}],...finishBrief,['Try broad-admin work — blocked',{type:'tryOldAdmin'}],['Try bulk-async polling — blocked',{type:'tryPolling'}]},
+ {name:'Service failures',description:'Service failure is neither no precedent nor permission to show an unchecked brief. Retry explicitly and retain the request / selected work.',steps:[['Submit clarified request',{type:'request',policy:'unique'}],['Start consideration',{type:'assess'}],['Assessment service fails',{type:'serviceFailure'}],['Try selecting before checked results — blocked',{type:'select',id:'mapping'}],...assessment,['Select checked mapping',{type:'select',id:'mapping'}],['Draft brief',{type:'brief'}],['Brief service fails',{type:'briefServiceFailure'}],...finishBrief]},
+ {name:'Evidence / original / review failures',description:'Reject a bad quotation, expose original-access failure and missing originals, then show independent partial work. Reference integrity and semantic support are separate gates.',steps:[['Submit clarified request',{type:'request',policy:'unique'}],...assessment,['Introduce quotation mismatch',{type:'quoteFailure'}],...assessment,['Try selecting bad-quotation work — blocked',{type:'select',id:'mapping'}],['Inspect the unavailable source',{type:'inspect',id:'mapping'}],['Restore fixture evidence',{type:'restore'}],['Simulate original access failure',{type:'originalFailure'}],...assessment,['Try selecting unavailable original — blocked',{type:'select',id:'mapping'}],['Mark original not retained',{type:'originalMissing'}],['Inspect honest missing-original state',{type:'inspect',id:'mapping'}],['Restore fixture evidence',{type:'restore'}],['Reject recovery comparison support',{type:'supportFailure'}],...assessment,['Select unaffected scoped work',{type:'select',id:'access'}],['Reject essential brief support',{type:'briefSupportFailure'}],...finishBrief]},
+ {name:'Essential correction lost',description:'Lose an essential correction after a brief was checked. Keep the selected item visible, withdraw the dependent brief, and never fall back to earlier broad-admin advice. Remove blocked work only by an explicit user action.',steps:[['Submit clarified request',{type:'request',policy:'unique'}],...assessment,['Select mapping',{type:'select',id:'mapping'}],['Select corrected scoped work',{type:'select',id:'access'}],...finishBrief,['Lose correction comment',{type:'correctionLoss'}],['Inspect excluded corrected artifact',{type:'inspect',id:'access'}],...assessment,['Try selecting affected work — blocked',{type:'select',id:'access'}],['Try earlier admin work — still blocked',{type:'tryOldAdmin'}],['Try dependent brief — withheld',{type:'brief'}],['Explicitly remove unavailable scoped work',{type:'remove',id:'access'}],...finishBrief]},
+ {name:'No useful precedent',description:'A requested continuous zero-downtime delivery approach has no supporting fixture work. Contrast evidence remains inspectable, but there is no invented migration plan or padded shortlist.',steps:[['Submit continuous zero-downtime request',{type:'request',scope:'continuous',policy:'unique',request:'Fictional request: continuous zero-downtime migration.'}],...assessment,['Inspect batch boundary',{type:'inspect',id:'batchScope'}],['Try selecting a batch mapping — blocked',{type:'select',id:'mapping'}],['Try a delivery brief — withheld',{type:'brief'}]]}
+];
+function render(){
+ document.getElementById('change').textContent=state.message;
+ const partial=!state.quoteOK||!state.correctionOK||state.original!=='demo'||!state.supportOK;
+ const policyLabels={unknown:'Not supplied',ambiguous:'Ambiguous wording',unique:'Confirmed unique IDs; reject duplicates',merge:'Required duplicate merging'};
+ document.getElementById('state').innerHTML=`<div class="row"><div><dl><dt>Client request</dt><dd>${esc(state.request)}</dd><dt>Requested delivery approach</dt><dd>${state.scope==='batch'?'Bounded CSV batch with scoped access':'Continuous zero-downtime migration'}</dd><dt>Repeated-ID constraint</dt><dd>${policyLabels[state.policy]}</dd></dl></div><div><dl><dt>Assessment / comparison gate</dt><dd>${esc(state.assessment)}${state.assessment==='ready'&&partial?' — partial; affected conclusions withheld':''}</dd><dt>Brief gate</dt><dd>${esc(state.brief)}</dd><dt>Fixture evidence</dt><dd>Mapping quotation: ${state.quoteOK?'matches':'mismatch'}; essential access correction: ${state.correctionOK?'retained':'lost / extraction incomplete'}; mapping original: ${esc(state.original)}; recovery assessment support: ${state.supportOK?'eligible':'rejected'}; brief support: ${state.briefSupportOK?'eligible':'rejected'}</dd></dl></div></div>${['unknown','ambiguous'].includes(state.policy)?'<p class="warning"><strong>Targeted client clarification:</strong> Are external IDs unique with duplicate rejection, or must duplicate IDs be merged? This changes mapping compatibility; unchanged reuse is withheld. Historical outcome gaps are not questions for the client to guess.</p>':''}`;
+ document.getElementById('request').value=state.request;document.getElementById('scope').value=state.scope;document.getElementById('policy').value=state.policy;
+ document.getElementById('actions').innerHTML=`<h3>Assessment and clarification</h3>${btn('Answer: unique IDs / reject duplicates','clarify')}${btn('Consider all eight slots (loading simulation)','assess')}${btn('Check assessment references','assessmentReferences')}${btn('Run separate assessment support review','assessmentReview')}<details><summary>Inject failures / blocked attempts (always clickable)</summary>${btn('Assessment service failure','serviceFailure')}${btn('Mapping quotation mismatch','quoteFailure')}${btn('Lose essential access correction','correctionLoss')}${btn('Original access failure','originalFailure')}${btn('Original not retained','originalMissing')}${btn('Reject recovery assessment support','supportFailure')}${btn('Reject brief support','briefSupportFailure')}${btn('Brief service failure','briefServiceFailure')}${btn('Restore fixture evidence; require recheck','restore')}${btn('Try selecting old broad-admin work','tryOldAdmin')}${btn('Try polling for required bulk-async work','tryPolling')}${Object.keys(work).map(id=>btn('Try selecting '+work[id].title,'select',id)).join('')}</details>${btn('Reset all in-memory state','reset')}`;
+ const coverageStatus={idle:'Not considered',loading:'Considering / drafting (simulated)',review:'Reference stage finished; separate support review pending',ready:'Consideration complete (simulated)',failed:'Service failed; no checked assessment'};
+ document.getElementById('coverage').innerHTML=`<p><strong>${state.assessment==='ready'?'8 / 8 placeholder slots considered':'No completed all-eight assessment yet'}</strong>. No vector prefilter, hidden exclusion, or context truncation is simulated. No actual cases have been authored or assessed.</p><details><summary>See all eight consideration slots</summary><table><thead><tr><th>Fictional placeholder</th><th>Consideration state</th><th>Evidence availability / result</th></tr></thead><tbody>${Array.from({length:8},(_,i)=>{const id=['mapping','access','handover'][i];return `<tr><td>Fixture slot ${i+1}</td><td>${coverageStatus[state.assessment]}</td><td>${id?(evidenceProblem(state,id)||'Non-corpus snippet supplied; checked only after both simulated gates'):i===3?'Contrast snippet only; not a useful lead':'No detailed history supplied. Empty illustrative slot, not a finding about the eventual corpus.'}</td></tr>`}).join('')}</tbody></table></details>`;
+ let leads='';
+ if(state.assessment!=='ready')leads='<p class="warning">Checked leads are hidden until all-case consideration, application reference checks, and a separate support review finish. An outage or rejected assessment is not a negative result.</p>';
+ else if(state.scope==='continuous')leads=`<p class="warning"><strong>No useful precedent in the available corpus — illustrative fixture result only.</strong> The batch boundary does not support the requested delivery approach. No useful implementation lead or migration brief is invented. Verify continuous migration capabilities outside this fixture.</p>${cite('batchScope')}${partial?'<p>Affected evidence is also unavailable: do not generalize this fixture message to an incomplete real corpus.</p>':''}`;
+ else{const ids=Object.keys(work).filter(id=>!evidenceProblem(state,id));leads=`<h3>${ids.length} checked ${ids.length===1?'lead':'leads'} (maximum three; no padding)</h3><p class="muted">Order is a compatibility/usefulness interpretation, not an objective safety score. Displayed lead = specific useful work, not approval of its whole case.${partial?' Partial evidence: unavailable/rejected work is withheld; this is not a full-corpus conclusion.':''}</p>`+ids.map(id=>{const w=work[id],conditional=id==='mapping'&&state.policy!=='unique';return `<article><h3>Fixture slot ${w.slot}: ${esc(w.title)} — ${conditional?'conditional / blocked unchanged reuse':'checked starting material'}</h3><span class="fact"><strong>What the source records:</strong> ${esc(w.premise)}<br><strong>Historical outcome:</strong> ${esc(w.outcome)}</span><span class="inference"><strong>Inferred compatibility, not historical fact:</strong> ${esc(w.inference)}${conditional?' Unchanged reuse is blocked: '+esc(unchangedProblem(state,id)):''}</span><span class="advice"><strong>Recommendation, not past success:</strong> ${esc(w.recommendation)}</span>${w.citations.map(cite).join('')}${btn('Select this particular work','select',id)}${btn('Try unchanged reuse','tryUnchanged',id)}</article>`}).join('')+Object.keys(work).filter(id=>evidenceProblem(state,id)).map(id=>`<p class="warning"><strong>${esc(work[id].title)} withheld:</strong> ${esc(evidenceProblem(state,id))}${cite(id)}</p>`).join('');}
+ document.getElementById('leads').innerHTML=leads;
+ document.getElementById('contrasts').innerHTML=state.assessment==='ready'?`<h3>Ruled-out contrasts — separate from useful leads</h3><p><strong>Source-established blocker:</strong> broad-admin importer work conflicts with the request’s scoped-access requirement. Its explicit correction only covers importer setup. ${state.correctionOK?'Both earlier advice and correction remain inspectable.':'The corrected artifact is unavailable; earlier admin advice does not become current. Withhold dependent access advice.'}</p>${cite('oldAccess')}${cite('access')}${btn('Try selecting blocked old work','tryOldAdmin')}<p><strong>Source-established contrast:</strong> a single-record polling example explicitly lacks bulk asynchronous operations; it cannot support that required capability unchanged. This constraint is a contrast example, not a requirement silently inferred from the entered request.</p>${cite('polling')}${btn('Try blocked bulk-async reuse','tryPolling')}${state.policy==='merge'?`<p><strong>Request-specific blocker:</strong> mapping rejects duplicates, while this request requires merging them. No supported merging adaptation is supplied.</p>${cite('mapping')}`:''}`:'';
+ const src=sources[state.source],problem=evidenceProblem(state,state.source);
+ document.getElementById('source').innerHTML=`<p><strong>FICTIONAL NON-CORPUS FIXTURE</strong> · slot ${src.slot} · ${esc(src.title)} · immutable fixture version ${src.version}</p><dl><dt>Source date</dt><dd>${esc(src.date)}</dd><dt>Passage location</dt><dd>${esc(src.location)}</dd><dt>Fixture passage identity (not a live citation)</dt><dd><code>demo/slot-${src.slot}/${esc(state.source)}/${src.version}/passage-1</code></dd></dl>${problem?`<p class="warning">${esc(problem)} The text below is unverified fixture inspection only, not usable checked evidence.</p>`:''}<blockquote>${esc(src.quote)}</blockquote><p>${esc(src.meaning)}</p><p class="muted">DOCX/PDF location shapes are mocked as text; no DOCX/PDF file was extracted. Earlier versions never redirect to a latest file. The real application must open/download the exact retained original and preserve notes, comments, tracked changes, tables, and locations or exclude the entire artifact.</p>${state.source==='mapping'&&state.original!=='demo'?'<p class="warning">No original open/download action succeeds in this simulated unavailable / not-retained state. There is no fallback masquerading as an original.</p>':'<p><strong>Original-access demonstration only:</strong> no real retained original exists. These buttons create a labelled plain-text fixture containing this exact displayed example/version, not a source artifact or extracted file.</p><button data-fixture="open">Open generated fixture text (not original)</button><button data-fixture="download">Download generated fixture text (not original)</button>'}`;
+ document.getElementById('selection').innerHTML=state.selected.length?state.selected.map(id=>`<article><strong>${esc(work[id].title)}</strong> — fixture slot ${work[id].slot}<br>${work[id].citations.map(cite).join('')}<p>${esc(selectionProblem(state,id)||'Checked work available; classification still constrained by request and outcome limitations.')}</p><p><strong>Unchanged-reuse gate:</strong> ${esc(unchangedProblem(state,id)||'Eligible for this fixture request; no success guarantee.')}</p>${btn('Remove this selected work','remove',id)}</article>`).join('')+'<p class="warning">Cross-case selection is not evidence that these artifacts work together. Preserve each source’s assumptions and verify the combination.</p>':'<p>No work selected. Select particular work only after its checked comparison is available.</p>';
+ let brief=`<p>Brief state: <strong>${esc(state.brief)}</strong>. No unchecked draft content is shown.</p>`;
+ if(state.brief==='ready'){
+ const reuse=state.selected.filter(id=>!unchangedProblem(state,id));
+ const adapt=state.selected.filter(id=>id==='handover');
+ const verify=state.selected.filter(id=>id==='mapping'&&unchangedProblem(state,id));
+ const items=(ids,kind)=>ids.length?ids.map(id=>`<li><strong>${esc(work[id].title)}</strong> (slot ${work[id].slot}). ${esc(kind==='reuse'?work[id].recommendation:kind==='adapt'?'Proposed change: fill owner names and schedule an exercise for this client; observed success remains unknown.':unchangedProblem(state,id))}${work[id].citations.map(cite).join('')}</li>`).join(''):'<li>None. Do not pad this section.</li>';
+ brief=`<p class="notice"><strong>Checked fictional brief:</strong> its own application reference stage and separate support-review stage completed by manual simulation. These are not actual service results or a guarantee.</p><h3>Reuse — supported unchanged work</h3><ul>${items(reuse,'reuse')}</ul><h3>Adapt — recommendations with explicit changes</h3><ul>${items(adapt,'adapt')}</ul><h3>Verify / blocked advice — before relying on work</h3><ul>${items(verify,'verify')}<li>New-client checks: destination field semantics, volume, role availability, ownership, and cross-case compatibility as relevant to the selected work. These are recommendations, not invented client requirements or source facts.</li><li>Historical evidence gaps: access rollout success and completed recovery testing are not recorded. Do not ask the client to guess these historical facts.</li></ul><p class="warning">A verify entry does not authorize unchanged use; no duplicate-merging solution, migration plan, or successful recovery outcome is invented. Historical success, inferred compatibility, and advice remain separate. Inspect each selected item’s source-backed premise above.</p>`;
+ }
+ document.getElementById('brief').innerHTML=brief;
+ document.getElementById('tabs').innerHTML=scenarios.map((x,i)=>`<button id="tab-${i}" role="tab" aria-controls="walkthrough" aria-selected="${i===scenarioIndex}" tabindex="${i===scenarioIndex?0:-1}" data-scenario="${i}">${esc(x.name)}</button>`).join('');
+ const scenario=scenarios[scenarioIndex];document.getElementById('walkthrough').setAttribute('aria-labelledby','tab-'+scenarioIndex);
+ document.getElementById('walkthrough').innerHTML=`<h3>${esc(scenario.name)}</h3><p>${esc(scenario.description)}</p><p>Step ${Math.min(step+1,scenario.steps.length)} of ${scenario.steps.length}${step===scenario.steps.length?' — complete; inspect state or restart.':''}</p><ol>${scenario.steps.map(([label],i)=>`<li><button data-step="${i}" ${i!==step?'disabled':''}>${esc(label)}</button>${i<step?' Completed':''}</li>`).join('')}</ol><button data-scenario="${scenarioIndex}">Restart this walkthrough</button>`;
+}
+function dispatch(a){state=reduce(state,a);render();}
+document.getElementById('request-form').addEventListener('submit',e=>{e.preventDefault();dispatch({type:'request',request:document.getElementById('request').value,scope:document.getElementById('scope').value,policy:document.getElementById('policy').value});});
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b||b.disabled)return;
+ if(b.dataset.scenario!==undefined){scenarioIndex=Number(b.dataset.scenario);step=0;dispatch({type:'reset'});document.getElementById('tab-'+scenarioIndex).focus();}
+ else if(b.dataset.step!==undefined){dispatch(scenarios[scenarioIndex].steps[step++][1]);}
+ else if(b.dataset.action){dispatch({type:b.dataset.action,id:b.dataset.id});}
+ else if(b.dataset.fixture){const src=sources[state.source];if(state.source==='mapping'&&state.original!=='demo'){dispatch({type:'originalFailure'});return;}const blob=new Blob([`FICTIONAL NON-CORPUS PROTOTYPE FIXTURE — NOT A RETAINED ORIGINAL\n${src.title}\nSlot ${src.slot}; ${src.version}; ${src.date}\n${src.location}\n\n${src.quote}\n`],{type:'text/plain;charset=utf-8'});const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;if(b.dataset.fixture==='download')link.download=`non-corpus-demo-${state.source}-${src.version}.txt`;else{link.target='_blank';link.rel='noopener';}link.click();setTimeout(()=>URL.revokeObjectURL(url),60000);}
+});
+document.getElementById('tabs').addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();scenarioIndex=e.key==='Home'?0:e.key==='End'?scenarios.length-1:(scenarioIndex+(e.key==='ArrowRight'?1:-1)+scenarios.length)%scenarios.length;step=0;dispatch({type:'reset'});document.getElementById('tab-'+scenarioIndex).focus();});
+render();
+</script>
+</body>
+</html>
+
+

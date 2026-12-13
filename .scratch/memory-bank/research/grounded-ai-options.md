@@ -1,0 +1,107 @@
+# Grounded AI options for Memory Bank
+
+**Next decision:** choose an evidence representation (native citations or application-managed passage references) before choosing a provider. These are options, not an architecture commitment.
+
+**Access date: 2026-10-13.** Scope: first-party OpenAI and Anthropic documentation for one curated team's explicitly synthetic project histories. This is documentation research only: no authenticated API request, key inspection, account provisioning, deployment, cost measurement, or quality evaluation was performed. No builds, tests, lint, formatters, or Git operations were run. The parent established that this directory is not a Git repository and has no remote; this local asset is not a pushed research branch.
+
+**Chronology caveat:** these are mutable pages retrieved in this session, not archived proof of what each page said at an earlier date. Most lack an absolute last-updated date; relative “updated … days ago” labels are not release evidence. Exact model IDs/prices below are what the retrieved official pages currently list, not a promise of this account's access. Anthropic's two retention pages contain materially different default-retention wording; that uncertainty is preserved below rather than silently resolved.
+
+## 1. Useful API and model options
+
+| Provider | Useful exact options documented | Consequence for this app |
+| --- | --- | --- |
+| OpenAI | `POST /v1/responses`; `gpt-6-luna` (focused, low-cost tasks), `gpt-6.1-sol` (balance capability/cost), `gpt-6-astra` (demanding synthesis). Each model page explicitly lists structured outputs, function calling, and `file_search`. | Either send selected source passages yourself or use hosted retrieval. Responses is the relevant surface for built-in tools; Sol's Chat Completions support excludes tool calling. |
+| Anthropic | `POST https://api.anthropic.com/v1/messages`; `claude-haiku-5-5` (extraction/routing), `claude-sonnet-5-5` (speed/capability), `claude-opus-5-5` (knowledge work). `claude-fable-5-1` is a stronger-reasoning option with a mandatory-retention constraint. | Send documents/passages or application search results through Messages. Native citations and JSON-schema output are distinct, incompatible output paths. |
+
+Sources: OpenAI [Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), [Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol), [Astra](https://developers.openai.com/api/docs/models/gpt-6-astra); Anthropic [model overview](https://platform.claude.com/docs/en/models/overview), [API overview](https://platform.claude.com/docs/en/api/overview), [structured-output supported models](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).
+
+- OpenAI's three options document a 1,050,000-token context window, maximum 922,000 input tokens, and maximum 128,000 output tokens. Sol cannot use `none` reasoning effort; Luna can. Anthropic's current lineup documents 1M context and 128K synchronous maximum output. These ceilings do not establish useful retrieval recall or comparison quality. [OpenAI model pages above; Anthropic model overview above]
+- Anthropic says dateless IDs from generation 4.6 onward are pinned snapshots, not moving aliases. OpenAI's pages list the exact dateless IDs above as their selectable snapshots. Record the requested/returned model with evaluation results; a model name alone does not reproduce a retrieval corpus or prompt. [Anthropic model overview above; OpenAI API [compatibility guidance](https://developers.openai.com/api/reference/overview)]
+- **[INFERENCE / evaluation options]** Compare Luna versus Sol, or Haiku versus Sonnet, on the same supported precedent, misleading near-match, conflicting/outdated evidence, and no-useful-precedent examples. Escalate to Astra or Opus only if those comparisons show a benefit. Provider marketing descriptions are not Memory Bank benchmark results.
+
+## 2. Structured reuse briefs versus native citations
+
+### OpenAI
+
+Responses structured output uses `text.format = {type: "json_schema", name, schema, strict: true}`; this is not ordinary JSON mode. The supported JSON Schema subset requires an object root (not root `anyOf`), all fields required, and `additionalProperties: false` on objects; nullable fields can represent absence. Limits include 5,000 object properties and 10 nesting levels. Handle refusal content and incomplete responses, including `max_output_tokens`/content-filter interruption, before treating output as a reuse brief. The docs explicitly warn that schema-conforming output can still contain mistakes or hallucinate for incompatible input. [Structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+
+Hosted File Search returns output-text `file_citation` annotations whose documented example includes `file_id`, `filename`, and an index into the answer. **That is a file reference, not a stable source-passage identifier or an extracted supporting quotation.** Search-result text is not returned by default: request `include: ["file_search_call.results"]` to inspect it. [File Search](https://developers.openai.com/api/docs/guides/tools-file-search)
+
+**Compatibility boundary:** the consulted OpenAI pages list both features for the selected models and do not state Anthropic's explicit citations-plus-schema ban. They do not demonstrate or guarantee a claim-to-passage citation contract inside an arbitrary reuse-brief schema. Do not promise that `text.format` plus File Search will supply native passage citations for every JSON claim without later API verification. Explicit retrieval followed by structured generation with application-owned passage IDs is a separately documented building-block option, not dependent on such a promise. [Model pages; Structured outputs; File Search above]
+
+### Anthropic
+
+Messages JSON output uses `output_config.format = {type: "json_schema", schema}`. `strict: true` on tools instead constrains tool names/inputs, not the prose answer. JSON Schema support is a subset: objects require `additionalProperties: false`; numeric bounds and string-length constraints are not supported by the grammar. SDK helpers can move unsupported constraints to descriptions and validate the original schema afterward; those descriptions are not enforced decoding constraints. A request has combined limits of 24 optional parameters and 16 union-type parameters across strict schemas, plus grammar complexity limits. Refusals (`stop_reason: "refusal"`, even HTTP 200) and truncation (`"max_tokens"`) can break schema conformance. [Structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
+
+Native document citations require `citations.enabled: true`; document citations must be enabled on all or none of the documents in a request. They return `cited_text` and request-relative document indices with character ranges for plain text (0-based), page ranges for PDFs (1-based), or block ranges for custom content (0-based); end positions are exclusive. Plain text/PDF text is sentence-chunked; custom content blocks are used without further chunking. `title`/`context` inform the model but cannot themselves be cited. Image citations are unsupported; scanned PDFs with no extractable text cannot provide these citations. Anthropic guarantees valid document pointers/extracted text, **not that every associated claim is logically entailed**. [Citations](https://platform.claude.com/docs/en/build-with-claude/citations)
+
+**Hard incompatibility:** enabling citations on a `document` or `search_result` while also supplying `output_config.format` (or deprecated `output_format`) returns HTTP 400. Therefore a one-call schema-constrained reuse brief must use application-managed references instead of enabled native citations. Alternatively render citation-bearing text blocks directly; a second formatting call is possible but costs another generation and must preserve/validate evidence mappings rather than turn uncited new claims into cited ones. The second-call approach is a planning inference, not a tested recipe. [Citations compatibility](https://platform.claude.com/docs/en/build-with-claude/citations#feature-compatibility)
+
+## 3. Retrieval and embeddings implications
+
+| Path | Documented capabilities and limits | Minimal-design implication |
+| --- | --- | --- |
+| OpenAI hosted retrieval | Vector-store uploads are automatically chunked, embedded, and indexed. `vectorStores.search` returns source files, chunks, and scores: default maximum 10 results, configurable up to 50; metadata filters, query rewriting, score thresholds, and hybrid semantic/keyword ranking controls are documented. Default chunking is 800 tokens with 400 overlap; file ceiling 512 MB / 5M tokens. Ingestion is asynchronous; removal is eventually consistent. | No separately implemented embedding pipeline is required. Preserve source artifacts outside the provider, wait for completed ingestion, and inspect retrieved passages. A similarity score is not proof of support or a calibrated “safe to reuse” score. |
+| OpenAI application-owned retrieval | `/v1/embeddings` offers `text-embedding-3-small` (default 1,536 dimensions) and `text-embedding-3-large` (3,072), adjustable via `dimensions`; documented per-input maximum is 8,192 tokens. | Own splitting, vector storage, retrieval, and passage/version mapping. Embedding a source does not create citations or establish its current validity. |
+| Anthropic supplied documents / RAG | Anthropic explicitly does **not** offer its own embedding model. `search_result` content blocks accept application-retrieved text with required `source`, `title`, `content`; `source` can be a stable internal ID or URL. Blocks can be sent directly or returned from an application tool. Citations are disabled by default and text-only. | This documented Messages path receives search results; it is not an OpenAI-style managed corpus index. Retrieval stays application-side. Within this two-provider scope, options include lexical search, a bounded whole-corpus prompt, or OpenAI embeddings followed by Claude generation; the last sends data to both providers. No unrelated embedding provider was researched or selected. |
+
+Sources: OpenAI [Retrieval](https://developers.openai.com/api/docs/guides/retrieval), [embeddings](https://developers.openai.com/api/docs/guides/embeddings); Anthropic [embeddings](https://platform.claude.com/docs/en/build-with-claude/embeddings), [search-result blocks](https://platform.claude.com/docs/en/build-with-claude/search-results). App implications are **[INFERENCE]**.
+
+**[INFERENCE / evidence-contract option]** Keep a versioned mapping from past case → original source artifact → stable passage ID → exact displayed text/location. Require each source-backed similarity/difference to reference supplied passages; resolve IDs and quotations against that mapping on the backend, not model-invented URLs. Keep generated recommendations distinct from source-backed facts, and separate reuse/adapt/verify. Empty evidence or “no useful precedent” must be representable. Valid IDs and matching quotes establish reference integrity only; claim support, conflicts, outdated guidance, and dangerous recommendations still need the planned human/evaluation checks. Never pre-clean synthetic histories just to improve retrieval.
+
+## 4. Relevant public prices — documentation, not app cost
+
+USD per **1M tokens**, standard synchronous first-party processing; no negotiated discount assumed. Cache columns are alternatives for applicable tokens, not a universal discount on every prompt.
+
+| Model | Uncached input | Cached input / read | Cache write | Output |
+| --- | ---: | ---: | ---: | ---: |
+| `gpt-6-luna` | $0.10 | $0.01 | $0.125 | $0.50 |
+| `gpt-6.1-sol` | $2 | $0.10 | $2.50 | $10 |
+| `gpt-6-astra` | $10 | $1 | $12.50 | $50 |
+| `claude-haiku-5-5` (prompt ≤100K) | $0.10 | $0.01 | $0.125 / $0.20 | $0.50 |
+| `claude-sonnet-5-5` | $2 | $0.10 | $2.50 / $4 | $10 |
+| `claude-opus-5-5` | $4 | $0.20 | $5 / $8 | $20 |
+
+Anthropic cache-write entries mean 5-minute / 1-hour cache. Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing), [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing). Anthropic's docs point to [public pricing](https://claude.com/pricing#api) as freshest; its static reader exposed consumer-plan content rather than API tables, so the figures here come from the detailed official API pricing document, not a live billing quote.
+
+- OpenAI's three GPT-6 options charge, for requests **over 272K input tokens**, 2× input/cache rates and 1.5× output rates for the full request. Haiku 5.5 prompts **over 100K** use $0.50 input / $2.50 output, $0.05 reads, and $0.625/$1 writes; cache tokens count toward the threshold. Current Sonnet/Opus 5.5 document standard rates across 1M context. Batch discounts are 50%, but asynchronous batch processing is not the same service as an interactive demo. [Pricing sources above]
+- OpenAI embeddings: small **$0.02**, large **$0.13** per 1M input tokens. Hosted File Search: **$2.50 / 1,000 tool calls** plus **$0.10 / GB-day** storage beyond the first 1 GB across stores. Billable storage is parsed chunks plus embeddings, not merely raw file bytes; retrieved/model tokens are additionally billed at model rates. Expiration policies can stop store charges; they do not substitute for checking source-file deletion. [OpenAI pricing; Retrieval above]
+- Anthropic native citations add some input overhead; extracted `cited_text` is not counted toward output tokens (nor input when round-tripped). There is no separate citation-call fee listed. Application retrieval hosting and any OpenAI embeddings remain additional costs. [Citations token costs](https://platform.claude.com/docs/en/build-with-claude/citations#token-costs)
+- **[INFERENCE / budgeting]** Compute projected cost from uncached input + cache writes + cache reads + billed output + retrieval calls + GB-days, using the selected model/routing tier. Record actual usage later, including reasoning/thinking, second formatting calls, and charged interrupted successful requests. Different tokenizers mean equal text is not equal billed token count. No “cost per reuse brief,” latency, or monthly budget has been measured.
+
+## 5. Account prerequisites, secrets, and retention
+
+### Accounts and backend boundary
+
+OpenAI requires API credentials for an organization/project and funded API billing; new accounts use prepaid billing, minimum documented purchase **$5**, with auto-reload enabled by default during setup. Positive credit does not remove rate/spend limits, and credit exhaustion is not an instantaneous spending cutoff. [API authentication](https://developers.openai.com/api/reference/overview), [prepaid billing](https://help.openai.com/en/articles/8264644-setting-up-and-managing-prepaid-api-billing)
+
+Anthropic requires a Claude Console account and API credentials; most organizations prepay, others have invoicing arrangements. Documented Max/Team monthly API credits require linking a Console organization; do not assume a chat subscription has already funded this app. Shared services can use service-account keys; key creation/billing require appropriate roles. Requests need `anthropic-version` (example `2023-06-01`), authentication, and JSON content type; multi-workspace keys also need `anthropic-workspace-id`. [API overview](https://platform.claude.com/docs/en/api/overview), [key setup](https://platform.claude.com/docs/en/get-api-key), [billing](https://support.claude.com/en/articles/8977456-how-do-i-pay-for-my-claude-api-usage)
+
+Both providers' secrets belong only in server environment variables/encrypted hosting secrets, never browser bundles, public source, client-visible responses, or demo logs. OpenAI explicitly prohibits client exposure; Anthropic's SDK disables browser use by default for that reason. **[INFERENCE / minimal public-app safeguard]** A backend proxy must also bound request size/output/concurrency and enforce access or usage limits; hiding a key alone does not stop visitors consuming the account's credits. [OpenAI authentication above; Anthropic [key security](https://support.claude.com/en/articles/9767949-api-key-best-practices-keeping-your-keys-safe-and-secure), [official SDK](https://github.com/anthropics/anthropic-sdk-typescript)]
+
+### Retention is separate from training
+
+| Provider | Documented retention/control facts | Planning constraint |
+| --- | --- | --- |
+| OpenAI | API data is not used for training unless explicitly opted in. Default abuse-monitoring content retention is up to 30 days, subject to legal/safety exceptions. Responses application state is stored for at least 30 days by default/`store: true`; use `store: false` to avoid that response-state storage, not abuse logs. ZDR/Modified Abuse Monitoring need prior approval. Files/vector stores are not ZDR-eligible and persist until deletion/expiry; the guide describes deletion lifecycle and exceptions. Prompt-cache state can survive up to 24 hours. | `store: false` is **not** a zero-retention guarantee. Hosted retrieval intentionally persists a corpus. Approval/model-specific safety controls and image/file exceptions can still apply. |
+| Anthropic | Commercial privacy policy says API inputs/outputs are deleted **within 30 days**, with legal/policy/contract exceptions. The API retention guide instead says conversation content is **not retained by default**, except Covered Models. ZDR requires a sales-enabled organization arrangement. Citations/Messages are eligible on eligible models; structured output retains its schema up to 24 hours since last use. Files are retained until deletion/expiry and are not ZDR-eligible. Fable/Mythos Covered Models require 30-day retention unless expressly authorized otherwise. | The two default-policy statements are not enough to promise an immediate-delete default for this account. Use the conservative within-30-days policy until contract/account controls clarify it. ZDR eligibility is not proof that ZDR is enabled. Keep source content/secrets out of cached schema definitions. |
+
+Sources: OpenAI [data controls](https://developers.openai.com/api/docs/guides/your-data); Anthropic [commercial retention policy](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data), [API retention/feature eligibility](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention). Conservative treatment is **[INFERENCE]**, not a reconciliation supplied by Anthropic. Neither vendor's “not trained on” statement means “not stored”; application logs/storage have their own retention.
+
+## 6. Options to carry into architecture/evidence decisions
+
+1. **Either provider + application-managed stable passage references:** retrieve/select original passages first, send bounded context, request a schema-constrained reuse brief with passage IDs. Fewest citation-format dependencies; support evaluation and backend reference validation remain application responsibilities. Embeddings are optional, not a prerequisite.
+2. **OpenAI hosted retrieval:** upload the curated synthetic corpus, inspect retrieval results, map source files/passages to originals, and generate the brief. Avoid owning vector indexing, but accept hosted state, ingestion lifecycle, storage fees, and a weaker native file-level citation locator. Do not rely on unverified JSON/citation combinations.
+3. **Anthropic native citation presentation:** pass selected documents or `search_result` blocks and render cited text directly; use custom blocks for controllable granularity. If a strict JSON brief is mandatory, switch to option 1 or assess a second formatting pass that preserves evidence mappings. Native citations do not implement retrieval or certify support.
+
+These are **[INFERENCE / recommendations as options]**, not selected providers, stacks, or promises of acceptance-test success. A small corpus may fit bounded direct context/lexical search without an embedding service; establish recall on the settled proof examples before adding infrastructure.
+
+### Still requires account or live-behavior verification later
+
+1. **Access:** actual organization/project/workspace, key roles, supported account region, model listing/availability, billing balance/credits, and RPM/TPM/spend limits. No account was inspected.
+2. **Retention:** opt-in training settings, effective ZDR/MAM/contract terms, Anthropic's conflicting default wording, model-specific overrides, and source-file/store deletion or expiry policies. No control was enabled or deletion exercised.
+3. **Request compatibility:** selected SDK/runtime and exact schema acceptance, citation response mapping, OpenAI File Search plus JSON behavior if used, refusal/truncation handling, and native offsets against stored original artifacts. No API smoke call occurred.
+4. **Evidence behavior:** retrieved expected sources, claim entailment, misleading similarities, conflicts/outdated records, refusal/no-precedent behavior, and whether generated recommendations stay distinct from facts. Documentation cannot settle these corpus-specific questions.
+5. **Cost/hosting:** actual token usage, cache hits, tool-call counts, indexed size, latency, concurrency, deployed backend secrets, and public-app usage bounds. Public prices above are documentation, not measured application cost or a funded budget.
+
+

@@ -1,0 +1,39 @@
+{
+  "name": "presentation",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "open-slide dev",
+    "build": "npm run build:css && open-slide build",
+    "preview": "open-slide preview",
+    "sync:skills": "open-slide sync:skills",
+    "build:css": "tailwindcss -i src/deck.css -o slides/memory-bank/deck.css",
+    "watch:css": "tailwindcss -i src/deck.css -o slides/memory-bank/deck.css --watch"
+  },
+  "dependencies": {
+    "@open-slide/core": "^2.0.0",
+    "@radix-ui/react-use-controllable-state": "^1.3.0",
+    "@xyflow/react": "^12.12.1",
+    "ai": "^7.0.162",
+    "ansi-to-react": "^6.2.6",
+    "class-variance-authority": "^0.7.1",
+    "cmdk": "^1.1.1",
+    "cn": "^0.5.2",
+    "lucide-react": "^1.68.0",
+    "motion": "^14.9.1",
+    "nanoid": "^6.0.2",
+    "radix-ui": "^1.8.1",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "shiki": "^4.6.0",
+    "streamdown": "^2.7.1",
+    "use-stick-to-bottom": "^1.1.6"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.3.4",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.5",
+    "wrangler": "^4.157.0"
+  }
+}

@@ -1,0 +1,739 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Memory Bank — a vibe-coding story</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Instrument+Serif:ital@0;1&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --paper: #f4f7fb;
+    --surface: #ffffff;
+    --ink: #162950;
+    --muted: #526277;
+    --accent: #0158ae;
+    --accent-strong: #162950;
+    --accent-pale: #edf5ff;
+    --line: #e2e8f0;
+    --control-border: #738095;
+    --quiet: #f8fafc;
+    --success: #15544f;
+    --success-pale: #e4f2ee;
+    --warn: #8a5a00;
+    --warn-pale: #fdf3e0;
+    --error: #9d2b2b;
+    --error-pale: #fbeaea;
+    --font-sans: "Manrope", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-serif: "Instrument Serif", Georgia, serif;
+    --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------- chrome ---------- */
+  #progress {
+    position: fixed; inset: 0 0 auto 0; height: 4px; z-index: 60;
+    background: var(--line);
+  }
+  #progress > div {
+    height: 100%; width: 0%;
+    background: var(--accent);
+    transition: width .35s ease;
+  }
+  #chrome {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 18px;
+    font: 500 12px/1 var(--font-mono);
+    color: var(--muted);
+    pointer-events: none;
+  }
+  #chrome .brand { letter-spacing: .1em; text-transform: uppercase; }
+  #counter { letter-spacing: .06em; }
+  #navbtns { display: flex; gap: 8px; pointer-events: auto; }
+  #navbtns button, #hint kbd {
+    font: 600 12px/1 var(--font-mono);
+    color: var(--muted); background: var(--surface);
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: 6px 10px; cursor: pointer;
+  }
+  #navbtns button:hover { color: var(--accent); border-color: var(--accent); }
+  #hint {
+    position: fixed; right: 18px; bottom: 46px; z-index: 59;
+    font: 500 11px/1.9 var(--font-mono); color: var(--muted);
+    text-align: right; opacity: .75; pointer-events: none;
+  }
+  #hint kbd { padding: 2px 5px; border-radius: 4px; cursor: default; }
+
+  /* ---------- deck ---------- */
+  #deck { position: fixed; inset: 0; }
+  .slide {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 56px clamp(40px, 7vw, 110px) 90px;
+    opacity: 0; visibility: hidden;
+    transform: translateY(14px) scale(.995);
+    transition: opacity .45s ease, transform .45s ease, visibility 0s linear .45s;
+    overflow: hidden auto;
+  }
+  .slide.active {
+    opacity: 1; visibility: visible; transform: none;
+    transition: opacity .45s ease, transform .45s ease;
+  }
+  .slide.past { transform: translateY(-10px) scale(.995); }
+
+  .eyebrow {
+    margin: 0 0 14px; color: var(--accent);
+    font: 600 12px/1.4 var(--font-mono);
+    letter-spacing: .16em; text-transform: uppercase;
+  }
+  h1, h2 { font-family: var(--font-serif); font-weight: 400; margin: 0; }
+  h1 { font-size: clamp(46px, 6.5vw, 84px); line-height: 1.02; letter-spacing: -.01em; }
+  h2 { font-size: clamp(34px, 4.4vw, 56px); line-height: 1.05; margin-bottom: 8px; }
+  h2 em, h1 em { font-style: italic; color: var(--accent); }
+  .lede { font-size: clamp(16px, 1.6vw, 21px); color: var(--muted); line-height: 1.55; max-width: 62ch; margin: 14px 0 0; }
+  .slide-body { margin-top: 34px; }
+
+  /* entrance stagger */
+  .slide.active .rise { animation: rise .55s cubic-bezier(.2,.7,.3,1) both; }
+  .slide.active .rise.d1 { animation-delay: .08s; }
+  .slide.active .rise.d2 { animation-delay: .16s; }
+  .slide.active .rise.d3 { animation-delay: .24s; }
+  .slide.active .rise.d4 { animation-delay: .32s; }
+  .slide.active .rise.d5 { animation-delay: .4s; }
+  @keyframes rise { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
+
+  /* ---------- shared components ---------- */
+  .grid { display: grid; gap: 18px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 16px; padding: 22px 24px;
+  }
+  .card h3 { margin: 0 0 8px; font: 700 17px/1.3 var(--font-sans); }
+  .card p { margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
+  .card .tag {
+    display: inline-block; margin-bottom: 10px; padding: 3px 10px;
+    border-radius: 999px; background: var(--accent-pale); color: var(--accent);
+    font: 600 11px/1.5 var(--font-mono); letter-spacing: .05em;
+  }
+  .num {
+    font-family: var(--font-serif); font-size: clamp(40px, 4.8vw, 64px);
+    line-height: 1; color: var(--ink); font-variant-numeric: tabular-nums;
+  }
+  .num small { font-size: .45em; color: var(--muted); font-family: var(--font-mono); font-weight: 500; }
+  .stat-label { margin-top: 10px; font: 600 12px/1.4 var(--font-mono); color: var(--muted); letter-spacing: .08em; text-transform: uppercase; }
+  .stat-sub { margin-top: 5px; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+
+  table.cmp { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  table.cmp th, table.cmp td { padding: 14px 20px; text-align: left; font-size: 14.5px; line-height: 1.5; border-bottom: 1px solid var(--line); }
+  table.cmp tr:last-child td { border-bottom: 0; }
+  table.cmp th { font: 700 12px/1.4 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; background: var(--quiet); color: var(--muted); border-bottom: 1px solid var(--line); }
+  table.cmp td:first-child { font-weight: 700; white-space: nowrap; }
+  table.cmp td li { margin: 0 0 4px; }
+
+  ul.tick { list-style: none; margin: 0; padding: 0; }
+  ul.tick li { position: relative; padding: 9px 0 9px 30px; font-size: 15.5px; line-height: 1.5; color: var(--ink); }
+  ul.tick li::before {
+    content: ""; position: absolute; left: 0; top: 13px; width: 14px; height: 8px;
+    border-left: 2.5px solid var(--accent); border-bottom: 2.5px solid var(--accent);
+    transform: rotate(-45deg);
+  }
+  ul.tick li b { color: var(--accent); }
+
+  .pill { display:inline-block; padding: 2px 9px; border-radius: 999px; font: 600 11.5px/1.6 var(--font-mono); }
+  .pill.ok { background: var(--success-pale); color: var(--success); }
+  .pill.bad { background: var(--error-pale); color: var(--error); }
+  .pill.warn { background: var(--warn-pale); color: var(--warn); }
+  .pill.info { background: var(--accent-pale); color: var(--accent); }
+
+  code, .mono { font-family: var(--font-mono); }
+  .quote {
+    border-left: 3px solid var(--accent); padding: 6px 0 6px 20px;
+    font-family: var(--font-serif); font-style: italic;
+    font-size: clamp(18px, 1.9vw, 24px); line-height: 1.45; color: var(--ink);
+  }
+  .quote cite { display: block; margin-top: 10px; font: 500 12px/1.4 var(--font-mono); font-style: normal; color: var(--muted); letter-spacing: .06em; }
+
+  /* ---------- slide 1 title ---------- */
+  .title-slide { align-items: flex-start; }
+  .title-slide .kicker { display:flex; align-items:center; gap:12px; margin-bottom: 26px; }
+  .title-slide .kicker img { width: 46px; height: 46px; }
+  .title-slide .kicker span { font: 600 13px/1 var(--font-mono); letter-spacing: .18em; text-transform: uppercase; color: var(--muted); }
+  .title-meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 38px; }
+  .title-meta .pill { font-size: 12.5px; padding: 6px 14px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); }
+  .title-meta .pill b { color: var(--accent); }
+
+  /* ---------- loop stepper ---------- */
+  .loop-wrap { display: grid; grid-template-columns: 1.15fr .85fr; gap: 26px; align-items: start; }
+  .loop-steps { display: flex; flex-direction: column; gap: 10px; counter-reset: step; }
+  .loop-step {
+    display: flex; gap: 16px; align-items: flex-start; text-align: left;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 15px 18px; cursor: pointer; width: 100%;
+    font-family: var(--font-sans);
+    transition: border-color .2s, box-shadow .2s, transform .2s;
+  }
+  .loop-step:hover { transform: translateX(4px); border-color: var(--control-border); }
+  .loop-step.on { border-color: var(--accent); box-shadow: 0 8px 24px rgba(1,88,174,.12); }
+  .loop-step .n {
+    flex: none; width: 34px; height: 34px; border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--accent-pale); color: var(--accent);
+    font: 700 14px/1 var(--font-mono);
+  }
+  .loop-step.on .n { background: var(--accent); color: #fff; }
+  .loop-step .t { font-weight: 700; font-size: 15.5px; }
+  .loop-step .d { color: var(--muted); font-size: 13.5px; margin-top: 3px; line-height: 1.45; }
+  #loop-detail { position: sticky; top: 0; }
+  #loop-detail .card { min-height: 300px; }
+  #loop-detail h3 { font-size: 19px; }
+  #loop-detail .real { margin-top: 14px; padding: 12px 14px; background: var(--quiet); border: 1px solid var(--line); border-radius: 10px; font: 500 12.5px/1.65 var(--font-mono); color: var(--muted); }
+  #loop-detail .real b { color: var(--accent); }
+
+  /* ---------- terminal ---------- */
+  .term {
+    background: #101a2c; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 18px 50px rgba(22,41,80,.22);
+  }
+  .term-bar { display: flex; align-items: center; gap: 7px; padding: 11px 14px; background: #0b1424; }
+  .term-bar i { width: 11px; height: 11px; border-radius: 50%; }
+  .term-bar i:nth-child(1){ background:#f5655b; } .term-bar i:nth-child(2){ background:#f6bd4f; } .term-bar i:nth-child(3){ background:#43c465; }
+  .term-bar span { margin-left: 10px; font: 500 11.5px/1 var(--font-mono); color: #7f8ba3; }
+  .term pre {
+    margin: 0; padding: 20px 22px; min-height: 240px;
+    font: 400 13.5px/1.7 var(--font-mono); color: #d6e2f5; white-space: pre-wrap;
+  }
+  .term .p { color: #6fd3a7; }
+  .term .cm { color: #63718e; }
+  .caret { display:inline-block; width: 8px; height: 15px; background:#6fd3a7; vertical-align: -2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* ---------- toolchain tabs ---------- */
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  .tabs button {
+    font: 600 13px/1 var(--font-sans); padding: 9px 16px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--surface); color: var(--muted); cursor: pointer;
+  }
+  .tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #tool-panel .card { min-height: 210px; }
+
+  /* ---------- arch diagram ---------- */
+  .arch-wrap { display: grid; grid-template-columns: 1.3fr .7fr; gap: 24px; align-items: start; }
+  .arch-node { cursor: pointer; transition: filter .2s; }
+  .arch-node:hover { filter: brightness(.97); }
+  .arch-node rect { fill: var(--surface); stroke: var(--line); stroke-width: 1.5; rx: 12; }
+  .arch-node.on rect { fill: var(--accent-pale); stroke: var(--accent); stroke-width: 2; }
+  .arch-node .nt { fill: var(--ink); font: 700 13px var(--font-sans); }
+  .arch-node .ns { fill: var(--muted); font: 400 10.5px var(--font-mono); }
+  .arch-edge { stroke: #9aa8bd; stroke-width: 1.8; fill: none; marker-end: url(#arr); }
+  #arch-detail .card { min-height: 260px; }
+
+  /* ---------- timeline ---------- */
+  .tl { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-top: 8px; }
+  .tl .day { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 13px; }
+  .tl .day .d { font: 700 12px/1 var(--font-mono); color: var(--accent); letter-spacing: .08em; }
+  .tl .day .n { font-family: var(--font-serif); font-size: 30px; margin: 8px 0 4px; }
+  .tl .day .w { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+  .tl .day.hot { border-color: var(--accent); background: var(--accent-pale); }
+
+  /* ---------- notes ---------- */
+  #notes {
+    position: fixed; left: 50%; transform: translateX(-50%) translateY(110%);
+    bottom: 0; width: min(760px, calc(100vw - 40px)); z-index: 70;
+    background: #101a2c; color: #d6e2f5; border-radius: 16px 16px 0 0;
+    padding: 20px 26px 26px; box-shadow: 0 -18px 50px rgba(16,26,44,.35);
+    transition: transform .35s cubic-bezier(.2,.7,.3,1);
+    max-height: 42vh; overflow: auto;
+  }
+  #notes.open { transform: translateX(-50%) translateY(0); }
+  #notes .nh { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  #notes .nh b { font: 600 11px/1 var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: #7f8ba3; }
+  #notes .nh button { background: none; border: 0; color: #7f8ba3; font: 600 16px/1 var(--font-sans); cursor: pointer; }
+  #notes p { margin: 0; font-size: 14.5px; line-height: 1.65; }
+
+  .slide .notes { display: none; }
+
+  /* ---------- overview ---------- */
+  #deck.overview { position: static; overflow: auto; height: 100%; padding: 40px; }
+  #deck.overview .slide {
+    position: relative; inset: auto; opacity: 1; visibility: visible; transform: none;
+    transition: none; height: 62vh; border: 1px solid var(--line); border-radius: 18px;
+    margin: 0 0 28px; cursor: pointer; overflow: hidden;
+    background: var(--paper);
+  }
+  #deck.overview .slide:hover { outline: 3px solid var(--accent); }
+  #deck.overview { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; align-content: start; }
+  #deck.overview .slide { zoom: .62; }
+  body.ov #chrome, body.ov #hint { display: none; }
+
+  @media (max-width: 900px) {
+    .loop-wrap, .arch-wrap { grid-template-columns: 1fr; }
+    .grid.c4 { grid-template-columns: 1fr 1fr !important; }
+    .tl { grid-template-columns: repeat(3, 1fr); }
+    #hint { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  }
+</style>
+</head>
+<body>
+
+<div id="progress"><div></div></div>
+
+<div id="deck">
+
+<!-- 1 · TITLE -->
+<section class="slide title-slide">
+  <div class="kicker rise"><span>Anduin hackathon · project presentation</span></div>
+  <h1 class="rise d1">Memory Bank</h1>
+  <p class="lede rise d2">Turn past project evidence into better reuse decisions —<br/>built in six days by one human and an AI pair-programmer.</p>
+  <div class="title-meta rise d3">
+    <span class="pill"><b>Oct 14–19, 2026</b> · 6 days</span>
+    <span class="pill"><b>192</b> commits</span>
+    <span class="pill"><b>60</b> merged PRs</span>
+    <span class="pill"><b>$0.15</b> total model spend</span>
+  </div>
+  <p class="lede rise d4" style="margin-top:34px; font-size:15px;">Thuong-Tuan Tran · <span class="mono" style="font-size:13px;">arrow keys to navigate · O overview · N speaker notes</span></p>
+  <aside class="notes">Introduce myself and the framing: this isn't a talk about the app — it's a talk about the process. Memory Bank was built almost entirely by prompting an AI coding agent, in six evenings. The interesting question: how do you vibe-code something you'd actually trust?</aside>
+</section>
+
+<!-- 2 · CHALLENGE -->
+<section class="slide">
+  <p class="eyebrow rise">01 · The challenge</p>
+  <h2 class="rise d1">Reuse decisions people can <em>actually check</em></h2>
+  <p class="lede rise d2">A delivery lead gets a new client request. Somewhere in past project files there's work that applies — but "the model said it's similar" isn't a decision. The brief: turn past project evidence into a <b>checked</b> reuse recommendation.</p>
+  <div class="slide-body grid rise d3" style="grid-template-columns:repeat(3,1fr)">
+    <div class="card"><span class="tag">INPUT</span><h3>A client request</h3><p>Natural-language scope + constraints that matter: scale, compatibility, what's explicitly out of scope.</p></div>
+    <div class="card"><span class="tag">EVIDENCE</span><h3>A reviewed corpus</h3><p>8 fictional cases · 24 original documents · versioned artifacts with exact passages and SHA-256 provenance.</p></div>
+    <div class="card"><span class="tag">OUTPUT</span><h3>A checked brief</h3><p>Reuse / Adapt / Verify — every claim linked to an inspectable source passage, reviewed by a second model pass.</p></div>
+  </div>
+  <p class="lede rise d4" style="margin-top:26px; font-size:15px;"><b>Key tension:</b> similarity is not proof. Unknowns must stay unknown — a person reviews every recommendation.</p>
+  <aside class="notes">State the problem in one breath, then the tension: RAG demos usually answer with confidence; this challenge demanded answerability. Every claim has to resolve to a real passage a human can open. That requirement shaped everything — including how I used AI to build it.</aside>
+</section>
+
+<!-- 3 · NUMBERS -->
+<section class="slide">
+  <p class="eyebrow rise">02 · Six days, by the numbers</p>
+  <h2 class="rise d1">Small team, <em>tight loop</em></h2>
+  <div class="slide-body grid c4 rise d2" style="grid-template-columns:repeat(4,1fr)">
+    <div class="card"><div class="num" data-count="192">0</div><div class="stat-label">commits</div><div class="stat-sub">avg 32/day · peak 71 on Oct 17</div></div>
+    <div class="card"><div class="num" data-count="60">0</div><div class="stat-label">merged PRs</div><div class="stat-sub">one issue → one branch → one PR</div></div>
+    <div class="card"><div class="num" data-count="20">0</div><div class="stat-label">test files</div><div class="stat-sub">TS + Python · run before every merge</div></div>
+    <div class="card"><div class="num" data-count="27">0</div><div class="stat-label">Cursor co-authored commits</div><div class="stat-sub">agent wrote the bulk of the diff</div></div>
+    <div class="card"><div class="num">$<span data-count-float="0.15">0</span></div><div class="stat-label">total model spend</div><div class="stat-sub">microUSD ledger · reconciled per call</div></div>
+    <div class="card"><div class="num" data-count="24">0</div><div class="stat-label">corpus originals</div><div class="stat-sub">8 fictional cases, SHA-256 pinned</div></div>
+    <div class="card"><div class="num" data-count="85">0</div><div class="stat-label">claims in live acceptance run</div><div class="stat-sub">14 more withheld by the gates</div></div>
+    <div class="card"><div class="num" data-count="0">0</div><div class="stat-label">fake fallbacks</div><div class="stat-sub">no key → jobs fail closed, honestly</div></div>
+  </div>
+  <aside class="notes">Let the counters run — they're the honest headline. Point out two numbers: 27 co-authored commits (the visible AI share; real share is higher since I directed everything through issues), and $0.15 — the entire qualified model spend for the project, because every call was gated and reconciled.</aside>
+</section>
+
+<!-- 4 · DIVISION OF LABOR -->
+<section class="slide">
+  <p class="eyebrow rise">03 · The vibe-coding split</p>
+  <h2 class="rise d1">Who did <em>what</em></h2>
+  <div class="slide-body rise d2">
+    <table class="cmp">
+      <tr><th style="width:180px">Role</th><th>Me — the human</th><th>The coding agent</th></tr>
+      <tr><td>Direction</td><td>Problem framing, scope calls, "no" to features</td><td>Proposes implementation shape per issue</td></tr>
+      <tr><td>Specification</td><td>Wrote issues with acceptance criteria as checkable contracts</td><td>Turned criteria into schemas, migrations, endpoints</td></tr>
+      <tr><td>Code</td><td>Reviewed every diff before merge</td><td>Wrote ~all of it: UI, Worker, DB, Python ingestion</td></tr>
+      <tr><td>Verification</td><td>Decided what counts as "verified"; approved each paid model call</td><td>Ran real browser + real DB checks, recorded evidence docs</td></tr>
+      <tr><td>Judgment</td><td>Failed eval → fix and re-qualify, or stop</td><td>Reported failures verbatim — no relabeling</td></tr>
+    </table>
+  </div>
+  <p class="lede rise d3" style="margin-top:24px; font-size:15px;">The vibe: <b>I never wrote code, but I also never accepted code I couldn't verify.</b></p>
+  <aside class="notes">This is the slide that defines "vibe-coding" for the panel. Emphasize the asymmetry: the agent had all the typing, I had all the judgment. The PR queue was my review interface — 60 PRs means 60 explicit accept/reject decisions, not one big prompt.</aside>
+</section>
+
+<!-- 5 · THE LOOP -->
+<section class="slide">
+  <p class="eyebrow rise">04 · The working loop</p>
+  <h2 class="rise d1">One issue, <em>one loop</em></h2>
+  <p class="lede rise d2">Every feature ran the same cycle. Click a step to see what really happened.</p>
+  <div class="slide-body loop-wrap rise d3">
+    <div class="loop-steps" id="loop-steps"></div>
+    <div id="loop-detail"><div class="card"><span class="tag" id="ld-tag">STEP</span><h3 id="ld-title"></h3><p id="ld-body"></p><div class="real" id="ld-real"></div></div></div>
+  </div>
+  <aside class="notes">Walk the loop once live — click each step. The point: the loop is boring on purpose. Same shape every time means verification is a habit, not a mood. Real examples are pulled straight from the git log and docs.</aside>
+</section>
+
+<!-- 6 · SPECS AS PROMPTS -->
+<section class="slide">
+  <p class="eyebrow rise">05 · Prompting strategy</p>
+  <h2 class="rise d1">Contracts first, <em>then code</em></h2>
+  <div class="slide-body grid rise d2" style="grid-template-columns:1fr 1fr; align-items:start">
+    <div>
+      <ul class="tick">
+        <li><b>JSON schemas before features</b> — <span class="mono">contracts/*.schema.json</span> pinned the corpus, manifest, and knowledge shapes first.</li>
+        <li><b>Acceptance criteria as prompts</b> — issues described observable outcomes, not implementations.</li>
+        <li><b>Negative requirements</b> — "no fallback provider", "withhold on conflict", "unknown stays unknown" were written down, not assumed.</li>
+        <li><b>Evidence demanded in the prompt</b> — every task ended with: prove it in a real browser, record the log.</li>
+      </ul>
+    </div>
+    <div class="term">
+      <div class="term-bar"><i></i><i></i><i></i><span>agent prompt — issue #17</span></div>
+      <pre id="type-target"></pre>
+    </div>
+  </div>
+  <aside class="notes">The typing animation plays automatically when this slide opens. Key insight for the panel: the quality of vibe-coding is the quality of your spec. A prompt that reads like an acceptance test produces code that behaves like one.</aside>
+</section>
+
+<!-- 7 · TOOLCHAIN -->
+<section class="slide">
+  <p class="eyebrow rise">06 · AI toolchain</p>
+  <h2 class="rise d1">Right tool, <em>right job</em></h2>
+  <div class="slide-body rise d2">
+    <div class="tabs" id="tool-tabs"></div>
+    <div id="tool-panel"><div class="card"><h3 id="tt-title"></h3><p id="tt-body"></p><div class="real" style="margin-top:14px;padding:12px 14px;background:var(--quiet);border:1px solid var(--line);border-radius:10px;font:500 12.5px/1.65 var(--font-mono);color:var(--muted)" id="tt-real"></div></div></div>
+  </div>
+  <aside class="notes">Two layers of AI in this project: the agent building it, and the models inside it. Worth pausing on the discipline symmetry — I gate the coding agent with PRs and evidence; the app gates its LLM with schemas and a second reviewer pass.</aside>
+</section>
+
+<!-- 8 · ARCHITECTURE -->
+<section class="slide">
+  <p class="eyebrow rise">07 · What got built</p>
+  <h2 class="rise d1">The system, <em>clickable</em></h2>
+  <div class="slide-body arch-wrap rise d2">
+    <svg viewBox="0 0 640 400" style="width:100%;height:auto" id="arch-svg" role="img" aria-label="Memory Bank architecture">
+      <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#9aa8bd"/></marker></defs>
+      <g class="arch-node" data-arch="ui"><rect x="20" y="20" width="290" height="80" rx="12"/><text class="nt" x="40" y="52">React 19 + Vite</text><text class="ns" x="40" y="72">Ask · Sources · workbench</text><text class="ns" x="40" y="88">Base UI · shared palette tokens</text></g>
+      <g class="arch-node" data-arch="api"><rect x="330" y="20" width="290" height="80" rx="12"/><text class="nt" x="350" y="52">Hono API</text><text class="ns" x="350" y="72">Cloudflare Workers</text><text class="ns" x="350" y="88">auth · admission · budget ledger</text></g>
+      <g class="arch-node" data-arch="queue"><rect x="330" y="130" width="290" height="70" rx="12"/><text class="nt" x="350" y="160">Queues + Workflows</text><text class="ns" x="350" y="180">durable 4-stage jobs · deadlines</text></g>
+      <g class="arch-node" data-arch="gates"><rect x="20" y="130" width="290" height="70" rx="12"/><text class="nt" x="40" y="160">Evidence gates</text><text class="ns" x="40" y="180">strict schemas · reference check</text></g>
+      <g class="arch-node" data-arch="data"><rect x="20" y="230" width="290" height="80" rx="12"/><text class="nt" x="40" y="262">PostgreSQL + R2</text><text class="ns" x="40" y="282">Neon prod · originals by SHA-256</text><text class="ns" x="40" y="298">microUSD spend ledger</text></g>
+      <g class="arch-node" data-arch="search"><rect x="330" y="230" width="290" height="80" rx="12"/><text class="nt" x="350" y="262">Workers AI + Vectorize</text><text class="ns" x="350" y="282">semantic browse in Sources</text><text class="ns" x="350" y="298">never selects Ask evidence</text></g>
+      <g class="arch-node" data-arch="model"><rect x="175" y="330" width="290" height="58" rx="12"/><text class="nt" x="195" y="355">Model endpoint</text><text class="ns" x="195" y="373">OpenRouter → openai/gpt-6-luna · OpenAI-only</text></g>
+      <path class="arch-edge" d="M310,60 L330,60"/><path class="arch-edge" d="M475,100 L475,130"/><path class="arch-edge" d="M330,165 L310,165"/><path class="arch-edge" d="M165,200 L165,230"/><path class="arch-edge" d="M400,330 L400,200"/><path class="arch-edge" d="M310,270 L330,270"/>
+    </svg>
+    <div id="arch-detail"><div class="card"><span class="tag" id="ad-tag">LAYER</span><h3 id="ad-title"></h3><p id="ad-body"></p></div></div>
+  </div>
+  <aside class="notes">Don't lecture the whole diagram — click two nodes max (Evidence gates + Model endpoint) and let the rest be Q&A bait. Note the deliberate choice: semantic search exists but is quarantined from the decision path.</aside>
+</section>
+
+<!-- 9 · TRUST -->
+<section class="slide">
+  <p class="eyebrow rise">08 · The hard part</p>
+  <h2 class="rise d1">Making AI output <em>checkable</em></h2>
+  <div class="slide-body grid rise d2" style="grid-template-columns:1fr 1fr">
+    <div class="card"><span class="tag">PRODUCT</span><h3>The app distrusts its own model</h3>
+      <ul class="tick" style="margin-top:10px">
+        <li>Every claim must cite an <b>exact passage ID</b> — server validates it exists.</li>
+        <li>A <b>second, independent review pass</b> marks each claim supported or not.</li>
+        <li>Conflicting evidence → the claim is <b>withheld</b>, not smoothed over.</li>
+        <li><b>cannot_be_established</b> is a valid, shipped result.</li>
+      </ul>
+    </div>
+    <div class="card"><span class="tag">PROCESS</span><h3>I distrusted my coding agent the same way</h3>
+      <ul class="tick" style="margin-top:10px">
+        <li>Nothing merged without a <b>real-browser, real-DB verification log</b>.</li>
+        <li><b>Immutable captures</b> — failed runs stay in the record, verbatim.</li>
+        <li><b>No auto-retry</b> of paid calls; each attempt needed explicit approval.</li>
+        <li>Independent review of <b>generated classifications</b>, not just code.</li>
+      </ul>
+    </div>
+  </div>
+  <p class="lede rise d3" style="margin-top:24px; font-size:15px;">Same principle at both layers: <b>generation is cheap; verification is the product.</b></p>
+  <aside class="notes">This is the thesis slide — say the last line slowly. The product's evidence gates and my PR-review loop are the same idea at different scales. Vibe-coding doesn't mean trusting vibes; it means building verification stronger than generation.</aside>
+</section>
+
+<!-- 10 · FAILURE -->
+<section class="slide">
+  <p class="eyebrow rise">09 · Where it broke</p>
+  <h2 class="rise d1">The eval that <em>failed</em></h2>
+  <div class="slide-body grid rise d2" style="grid-template-columns:1.05fr .95fr; align-items:start">
+    <div>
+      <div class="quote">The model accepted a false claim: that the explicitly-requested sandbox scope was "unstated."<cite>FIRST FROZEN H1–H4 EVALUATION · commit 9040a92 · "Record failed frozen qualification without tuning"</cite></div>
+      <ul class="tick" style="margin-top:26px">
+        <li>The job <b>failed the reference gate</b> → UI showed <i>"Evidence check failed. No past-example result is available."</i></li>
+        <li>Capture and verdict kept <b>immutable</b> — recorded as evidence, not deleted.</li>
+        <li>Fix: separate <b>request-constraint inventories</b> in drafting and independent review.</li>
+        <li>Re-qualified on a fresh paid attempt — <b>only after owner approval</b>.</li>
+      </ul>
+    </div>
+    <div class="card"><span class="tag">WHY IT MATTERS</span><h3>The gates caught what vibes would have shipped</h3><p style="margin-top:8px">A hand-written demo would have let that claim through and no one would have noticed. The fail-closed path turned a model error into a legible, fixable contract defect.</p><p style="margin-top:14px"><span class="pill bad">before: false claim accepted</span><br/><br/><span class="pill ok">after: constraint inventories cross-checked by both passes</span></p></div>
+  </div>
+  <aside class="notes">Panels respect an honest failure more than a polished demo. Frame it: vibe-coding doesn't prevent AI errors — the process around it must catch them. The commit message "without tuning" is deliberate: we fixed the contract, we didn't massage prompts until it passed.</aside>
+</section>
+
+<!-- 11 · GUARDRAILS -->
+<section class="slide">
+  <p class="eyebrow rise">10 · Guardrails</p>
+  <h2 class="rise d1">Discipline you can <em>audit</em></h2>
+  <div class="slide-body grid rise d2" style="grid-template-columns:repeat(3,1fr)">
+    <div class="card"><span class="tag">MONEY</span><h3>MicroUSD ledger</h3><p>$5 admission cap · $0.30/call and $0.60/phase holds · every terminal phase reconciled against provider records · overage blocks new admissions.</p></div>
+    <div class="card"><span class="tag">MODEL</span><h3>Pinned + constrained</h3><p>One provider, no fallback · strict JSON schema · <span class="mono">require_parameters</span> · reasoning off · 120s deadline · per-provider protocol contracts.</p></div>
+    <div class="card"><span class="tag">PROCESS</span><h3>Evidence over vibes</h3><p>Issue → branch → PR → verification doc. Paid calls disabled by default. Failed runs recorded verbatim. No deployment without sign-off.</p></div>
+  </div>
+  <p class="lede rise d3" style="margin-top:24px; font-size:15px;">Result: <b>$0.15</b> total reconciled spend across the whole project — every cent attributable.</p>
+  <aside class="notes">The ledger is the most "un-vibe" thing in the project and it's the point. When an agent can spend money, accounting is a safety feature. Fresh ledgers start with admission disabled — you opt IN to spend, per attempt.</aside>
+</section>
+
+<!-- 12 · TIMELINE -->
+<section class="slide">
+  <p class="eyebrow rise">11 · The six days</p>
+  <h2 class="rise d1">How it <em>actually went</em></h2>
+  <div class="slide-body tl rise d2">
+    <div class="day"><div class="d">OCT 14</div><div class="num">3</div><div class="w">repo, contracts, first workflow commit</div></div>
+    <div class="day"><div class="d">OCT 15</div><div class="num">25</div><div class="w">evidence gates · palette tokens from Anduin's public CSS</div></div>
+    <div class="day"><div class="d">OCT 16</div><div class="num">16</div><div class="w">evidence dialog · artifact-owned claims</div></div>
+    <div class="day hot"><div class="d">OCT 17</div><div class="num">71</div><div class="w">peak day — qualification, brief workflow, PRs #1–#22</div></div>
+    <div class="day"><div class="d">OCT 18</div><div class="num">38</div><div class="w">production deploy on Cloudflare + Neon</div></div>
+    <div class="day"><div class="d">OCT 19</div><div class="num">39</div><div class="w">Sources browser, history/saved, final checks</div></div>
+  </div>
+  <p class="lede rise d3" style="margin-top:26px; font-size:15px;">Peak commit hours: <b>9–10pm</b>. Vibe-coding happened after dinner; verification happened before merge.</p>
+  <aside class="notes">The timeline makes the workflow tangible: slow contract-heavy start, a 71-commit peak once the loop was established, then deploy and polish. If asked about sustainability — this is a hackathon cadence, not a steady state.</aside>
+</section>
+
+<!-- 13 · LESSONS -->
+<section class="slide">
+  <p class="eyebrow rise">12 · Lessons</p>
+  <h2 class="rise d1">What I'd tell <em>anyone vibe-coding</em></h2>
+  <div class="slide-body grid rise d2" style="grid-template-columns:1fr 1fr">
+    <ul class="tick" style="display:flex;flex-direction:column;gap:6px">
+      <li><b>Write issues like acceptance tests.</b> Vague prompts produce plausible code, not correct code.</li>
+      <li><b>Small PRs are the review interface.</b> 60 small merges &gt; 6 big ones you can't actually read.</li>
+      <li><b>Make "I don't know" a valid output</b> — for the model, and for the agent.</li>
+    </ul>
+    <ul class="tick" style="display:flex;flex-direction:column;gap:6px">
+      <li><b>Verify in the real environment.</b> Browser, DB, provider records — not "looks right".</li>
+      <li><b>Keep failures in the record.</b> They're evidence the gates work.</li>
+      <li><b>Gate spend like code.</b> An agent with a credit card needs a ledger, not trust.</li>
+    </ul>
+  </div>
+  <div class="quote rise d3" style="margin-top:34px">Vibe-coding works when verification is stronger than generation.</div>
+  <aside class="notes">Land on the quote. If there's one sentence the panel remembers, it's this one. Everything in the deck — the ledger, the gates, the PR loop — is an instance of it.</aside>
+</section>
+
+<!-- 14 · CLOSE -->
+<section class="slide title-slide">
+  <p class="eyebrow rise">13 · Close</p>
+  <h2 class="rise d1">Six days. One human. <em>An auditable trail.</em></h2>
+  <p class="lede rise d2">Memory Bank runs live on Cloudflare + Neon. Locally: <span class="mono" style="background:var(--accent-pale);padding:2px 8px;border-radius:6px;">npm run dev → 127.0.0.1:8787</span></p>
+  <div class="slide-body grid rise d3" style="grid-template-columns:repeat(3,1fr)">
+    <div class="card"><span class="tag">SEE</span><h3>The product</h3><p>Ask workflow, Sources browser, evidence inspector, checked briefs.</p></div>
+    <div class="card"><span class="tag">READ</span><h3>The trail</h3><p><span class="mono">docs/qualification-*.md</span>, <span class="mono">workbench-*.md</span> — failures and verdicts, verbatim.</p></div>
+    <div class="card"><span class="tag">ASK</span><h3>Anything</h3><p>Prompts, costs, what the agent got wrong, what I'd do differently.</p></div>
+  </div>
+  <p class="lede rise d4" style="margin-top:36px; font-family:var(--font-serif); font-size:30px;">Thank you — questions?</p>
+  <aside class="notes">Offer the live demo if the panel wants it — the app runs offline with the cf local simulation and needs no paid calls to browse Sources. Have the qualification doc ready to open; it's the best answer to "how do you know it works?"</aside>
+</section>
+
+</div>
+
+<div id="hint"><kbd>←</kbd><kbd>→</kbd> navigate · <kbd>O</kbd> overview · <kbd>N</kbd> notes · <kbd>F</kbd> fullscreen</div>
+<div id="chrome">
+  <span class="brand">memory bank · vibe-coding deck</span>
+  <span id="counter">1 / 14</span>
+  <div id="navbtns"><button id="prev" aria-label="Previous">←</button><button id="next" aria-label="Next">→</button></div>
+</div>
+<div id="notes"><div class="nh"><b>speaker notes</b><button id="notes-x" aria-label="Close">×</button></div><p id="notes-body"></p></div>
+
+<script>
+(function(){
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var i = 0, deck = document.getElementById('deck');
+  var notesEl = document.getElementById('notes'), notesBody = document.getElementById('notes-body');
+
+  /* ---------- data ---------- */
+  var LOOP = [
+    { t:'Write the issue', d:'Scope, constraints, acceptance criteria — checkable, not vibes.',
+      real:'<b>Real:</b> issue #4 specified claim-level evidence, withheld counts, and "unknown stays unknown" before any workbench code existed.' },
+    { t:'Agent implements on a branch', d:'Cursor agent picks up the issue, opens a PR. One issue = one branch = one PR.',
+      real:'<b>Real:</b> 60 PRs merged — e.g. PR #17 "checked reuse workbench", PR #20 "independent artifact dispositions".' },
+    { t:'Verify in the real stack', d:'Chromium + real Postgres + cf local R2/Queues — never "the code looks right".',
+      real:'<b>Real:</b> workbench doc records an 848-char clarification asserted byte-for-byte before submission, with timings and provider charges.' },
+    { t:'Record evidence', d:'Qualification and workbench docs capture runs verbatim — failures included.',
+      real:'<b>Real:</b> docs/qualification-2026-10-15.md keeps a failed frozen eval and its verdict, immutable, next to the passing one.' },
+    { t:'Merge — or send back', d:'A failed gate is a new issue, not a quiet patch. No paid retry without approval.',
+      real:'<b>Real:</b> first H1–H4 eval failed → contract changed (request-constraint inventories) → fresh approved attempt passed.' }
+  ];
+  var TOOLS = [
+    { k:'Cursor agent', t:'The builder', b:'Primary implementer: wrote the Worker, React UI, migrations, Python ingestion, and tests — always inside an issue-scoped branch and PR. Co-authored 27 commits; effectively authored most of the diff.',
+      r:'Division of labor: agent types → human reviews diffs → merge is a decision, not a default.' },
+    { k:'gh + issues', t:'The memory', b:'GitHub issues carried the spec; PRs carried the evidence. The agent could lose context — the issue could not. Every acceptance trail links back to an issue number.',
+      r:'Commits like "Merge pull request #20 from fix/independent-artifact-dispositions" are the audit trail.' },
+    { k:'Chromium + real DB', t:'The verifier', b:'Verification ran the actual built app — real Worker, real Postgres, real R2/Queue simulation. Claims like "displayed both supported changes" are browser observations, not test mocks.',
+      r:'Even byte-level download integrity of source originals was checked independently (SHA-256).' },
+    { k:'OpenRouter / gpt-6-luna', t:'The model inside', b:'In-product model: pinned OpenAI-only route, allow_fallbacks off, strict JSON schema, require_parameters. Four stage calls per decision: assessment draft + review, brief draft + review.',
+      r:'~$0.0116 for a two-stage run · 61.6s processing in the live acceptance job.' },
+    { k:'Workers AI + Vectorize', t:'The browse layer', b:'Semantic search over passages for the Sources browser — deliberately quarantined: it never selects evidence for Ask. Retrieval assists browsing; it does not decide.',
+      r:'A design guardrail the panel can probe: similarity is not proof.' }
+  ];
+  var ARCH = {
+    ui:    { tag:'FRONTEND', t:'React 19 + Vite', b:'Ask workbench, Sources browser, lineage, history. Base UI primitives; palette tokens derived from Anduin\'s public stylesheets — the app wears the client\'s brand honestly.' },
+    api:   { tag:'EDGE', t:'Hono on Cloudflare Workers', b:'All routes, auth, and admission control at the edge. Operator endpoints manage the budget ledger; nothing paid runs without an explicit admission.' },
+    queue: { tag:'DURABLE JOBS', t:'Queues + Workflows', b:'Each Ask/Brief is a durable multi-stage job: draft → support review → brief → brief review. Step deadlines, persisted state, safe retries for the pipeline — never for paid calls.' },
+    gates: { tag:'TRUST LAYER', t:'Evidence gates', b:'Strict AJV/Zod schemas validate structure; the server then validates every cited passage reference against the pinned corpus. Failed gate → fail-closed UI, no partial answer.' },
+    data:  { tag:'STATE', t:'Postgres + R2', b:'Neon in production, Docker locally. R2 holds the 24 originals; the manifest is SHA-256 pinned so every claim resolves to an exact byte-identical source. The microUSD ledger lives here too.' },
+    search:{ tag:'RETRIEVAL', t:'Workers AI + Vectorize', b:'Semantic passage search for Sources browsing only. Explicitly firewalled from Ask evidence selection — a guardrail against "similar = relevant" leakage.' },
+    model: { tag:'MODEL', t:'Configurable endpoint', b:'OpenRouter default: openai/gpt-6-luna on an OpenAI-only route, fallbacks disabled, strict schemas. Provider is swappable (OpenAI-compatible / Anthropic / OpenCode Go) — one per deployment, no silent failover.' }
+  };
+  var PROMPT_TEXT =
+'Issue #17 — checked reuse workbench\n\n'+
+'$ Build on PR #16. Add clarification lineage:\n'+
+'  · approved clarification may REPLACE a disposition\n'+
+'  · every change needs 2 checked recommendation claims\n'+
+'  · unsupported claim → withhold, never fill\n'+
+'  · selections invalidate immediately on new evidence\n\n'+
+'$ Verify: real Chromium, real job, byte-exact input.\n'+
+'  Record timings + provider charge in the workbench doc.\n'+
+'  No retries of paid calls without my approval.';
+
+  /* ---------- navigation ---------- */
+  function go(n, push){
+    n = Math.max(0, Math.min(slides.length-1, n));
+    slides[i].classList.remove('active','past');
+    i = n;
+    slides.forEach(function(s,k){ s.classList.toggle('past', k<i); });
+    slides[i].classList.add('active');
+    document.getElementById('counter').textContent = (i+1)+' / '+slides.length;
+    document.querySelector('#progress > div').style.width = ((i+1)/slides.length*100)+'%';
+    if(push !== false) history.replaceState(null,'','#'+(i+1));
+    onActivate(i);
+    if(notesEl.classList.contains('open')) showNotes();
+  }
+  function next(){ go(i+1); } function prev(){ go(i-1); }
+
+  /* ---------- per-slide activation ---------- */
+  var typed = false;
+  function onActivate(idx){
+    var s = slides[idx];
+    s.querySelectorAll('[data-count]').forEach(animCount);
+    s.querySelectorAll('[data-count-float]').forEach(animFloat);
+    if(s.querySelector('#type-target') && !typed){ typed = true; typePrompt(); }
+  }
+  function animCount(el){
+    var target = +el.dataset.count, t0 = null;
+    function step(ts){
+      if(!t0) t0 = ts;
+      var p = Math.min(1,(ts-t0)/900), e = 1-Math.pow(1-p,3);
+      el.textContent = Math.round(target*e);
+      if(p<1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+  function animFloat(el){
+    var target = +el.dataset.countFloat, t0 = null;
+    function step(ts){
+      if(!t0) t0 = ts;
+      var p = Math.min(1,(ts-t0)/900), e = 1-Math.pow(1-p,3);
+      el.textContent = (target*e).toFixed(2);
+      if(p<1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+
+  /* ---------- loop stepper ---------- */
+  var stepsEl = document.getElementById('loop-steps');
+  LOOP.forEach(function(s,k){
+    var b = document.createElement('button');
+    b.className = 'loop-step'; b.innerHTML = '<span class="n">'+(k+1)+'</span><span><span class="t">'+s.t+'</span><br/><span class="d">'+s.d+'</span></span>';
+    b.addEventListener('click', function(){ pickStep(k); });
+    stepsEl.appendChild(b);
+  });
+  function pickStep(k){
+    stepsEl.querySelectorAll('.loop-step').forEach(function(el,j){ el.classList.toggle('on', j===k); });
+    document.getElementById('ld-tag').textContent = 'STEP '+(k+1)+' / '+LOOP.length;
+    document.getElementById('ld-title').textContent = LOOP[k].t;
+    document.getElementById('ld-body').textContent = LOOP[k].d;
+    document.getElementById('ld-real').innerHTML = LOOP[k].real;
+  }
+  pickStep(0);
+
+  /* ---------- tool tabs ---------- */
+  var tabsEl = document.getElementById('tool-tabs');
+  TOOLS.forEach(function(t,k){
+    var b = document.createElement('button'); b.textContent = t.k;
+    b.addEventListener('click', function(){ pickTool(k); });
+    tabsEl.appendChild(b);
+  });
+  function pickTool(k){
+    tabsEl.querySelectorAll('button').forEach(function(el,j){ el.classList.toggle('on', j===k); });
+    document.getElementById('tt-title').textContent = TOOLS[k].k+' — '+TOOLS[k].t;
+    document.getElementById('tt-body').textContent = TOOLS[k].b;
+    document.getElementById('tt-real').innerHTML = TOOLS[k].r;
+  }
+  pickTool(0);
+
+  /* ---------- arch detail ---------- */
+  document.querySelectorAll('.arch-node').forEach(function(g){
+    g.addEventListener('click', function(){ pickArch(g.dataset.arch); });
+  });
+  function pickArch(k){
+    document.querySelectorAll('.arch-node').forEach(function(g){ g.classList.toggle('on', g.dataset.arch===k); });
+    document.getElementById('ad-tag').textContent = ARCH[k].tag;
+    document.getElementById('ad-title').textContent = ARCH[k].t;
+    document.getElementById('ad-body').textContent = ARCH[k].b;
+  }
+  pickArch('gates');
+
+  /* ---------- typing ---------- */
+  function typePrompt(){
+    var el = document.getElementById('type-target'), txt = PROMPT_TEXT, pos = 0;
+    el.innerHTML = '<span class="cm"># spec-as-prompt: what the agent actually received</span>\n\n';
+    (function tick(){
+      if(pos >= txt.length){ el.innerHTML += '<span class="caret"></span>'; return; }
+      var ch = txt.slice(pos, pos+2); pos += 2;
+      el.innerHTML += ch.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+      setTimeout(tick, 14);
+    })();
+  }
+
+  /* ---------- notes / overview / keys ---------- */
+  function showNotes(){
+    var n = slides[i].querySelector('.notes');
+    notesBody.textContent = n ? n.textContent.trim() : 'No notes for this slide.';
+  }
+  function toggleNotes(){ notesEl.classList.toggle('open'); if(notesEl.classList.contains('open')) showNotes(); }
+  function toggleOverview(){
+    var on = deck.classList.toggle('overview');
+    document.body.classList.toggle('ov', on);
+    if(on){ deck.scrollTop = 0; }
+  }
+
+  document.addEventListener('keydown', function(e){
+    if(e.key==='ArrowRight'||e.key===' '||e.key==='PageDown'){ e.preventDefault(); next(); }
+    else if(e.key==='ArrowLeft'||e.key==='PageUp'){ e.preventDefault(); prev(); }
+    else if(e.key==='Home'){ go(0); }
+    else if(e.key==='End'){ go(slides.length-1); }
+    else if(e.key==='o'||e.key==='O'){ toggleOverview(); }
+    else if(e.key==='Escape' && deck.classList.contains('overview')){ toggleOverview(); }
+    else if(e.key==='n'||e.key==='N'){ toggleNotes(); }
+    else if(e.key==='f'||e.key==='F'){ document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+  });
+  document.getElementById('next').addEventListener('click', next);
+  document.getElementById('prev').addEventListener('click', prev);
+  document.getElementById('notes-x').addEventListener('click', toggleNotes);
+  deck.addEventListener('click', function(e){
+    if(deck.classList.contains('overview')){
+      var s = e.target.closest('.slide');
+      if(s){ toggleOverview(); go(slides.indexOf(s)); }
+    }
+  });
+  var tx = null;
+  document.addEventListener('touchstart', function(e){ tx = e.touches[0].clientX; }, {passive:true});
+  document.addEventListener('touchend', function(e){
+    if(tx===null) return;
+    var dx = e.changedTouches[0].clientX - tx;
+    if(Math.abs(dx) > 60) dx < 0 ? next() : prev();
+    tx = null;
+  }, {passive:true});
+
+  /* ---------- init ---------- */
+  var h = parseInt((location.hash||'').replace('#',''),10);
+  go(isNaN(h) ? 0 : h-1, false);
+})();
+</script>
+</body>
+</html>

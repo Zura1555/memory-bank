@@ -1,0 +1,7 @@
+Read `.scratch/memory-bank/research/neon-durable-jobs-fit.md` — complete integrated note, including DurableJobsFit’s section.
+
+- **Database verdict:** Neon + cache-disabled Hyperdrive + `pg` is feasible; use Neon’s **direct origin**, not its pooled endpoint. Postgres adds conventional short transactions/row locking, but required durable jobs **do not require replacing D1**. [Origin guidance](https://developers.cloudflare.com/hyperdrive/examples/connect-to-postgres/postgres-database-providers/neon/), [pooling](https://developers.cloudflare.com/hyperdrive/concepts/connection-pooling/), [freshness](https://developers.cloudflare.com/hyperdrive/concepts/query-caching/).
+- **Both services retained:** Queues buffers delivery; Workflows executes durable stages. Transactional outbox, stable job/attempt identities and conservative uncertain-call reservations remain necessary; neither guarantees exactly-once model billing.
+- **Corrections/prerequisites:** Hyperdrive supports Free and Paid despite the older Neon guide; genuinely idle pools do not inherently prevent Neon suspension. Account access, connection headroom, combined wake behavior, replay correctness, retention/privacy and actual costs remain unproven. [Pricing](https://developers.cloudflare.com/hyperdrive/platform/pricing/), [Neon lifecycle](https://neon.com/docs/introduction/compute-lifecycle/).
+
+No architecture/issue/map edits, provisioning, calls or verification executed.

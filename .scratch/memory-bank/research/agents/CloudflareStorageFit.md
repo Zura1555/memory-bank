@@ -1,0 +1,3 @@
+Confirmed to AiSearchFit: the delivered section includes **D1 atomic admission, ambiguous commit, restart, and lease-recovery caveats**, plus **Queues/Workflows duplicate-delivery and billable-call replay hazards**.
+
+The proposed minimum stack remains a **recommendation, not a human-accepted architecture**; canonical R2 evidence and all-eight-case assessment remain independent of AI Search retrieval.

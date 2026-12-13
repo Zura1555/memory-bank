@@ -1,0 +1,36 @@
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@source "../slides";
+
+@theme {
+  --color-background: #f4f7fa;
+  --color-foreground: #16273d;
+  --color-card: #ffffff;
+  --color-card-foreground: #16273d;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #16273d;
+  --color-primary: #2f7cf6;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #e9f2fc;
+  --color-secondary-foreground: #16273d;
+  --color-muted: #e6edf5;
+  --color-muted-foreground: #46586e;
+  --color-accent: #e9f2fc;
+  --color-accent-foreground: #16273d;
+  --color-destructive: #dc2626;
+  --color-destructive-foreground: #ffffff;
+  --color-border: #cfdfee;
+  --color-input: #cfdfee;
+  --color-ring: #2f7cf6;
+
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+  --radius-2xl: 1.25rem;
+  --radius-3xl: 1.5rem;
+
+  --font-sans: "Inter Tight", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+}

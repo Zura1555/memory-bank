@@ -20,7 +20,7 @@ const corpus = await loadCorpus({ ORIGINALS: { get: async (key: string) => {
 
 const client = new pg.Client({ connectionString: process.env.PRODUCTION_DATABASE_URL, ssl: true });
 await client.connect();
-const jobId = "611eb493-4a07-455a-8b72-179a28b87f36";
+const jobId = "46cf1799-c90f-490c-8720-2bd7be6385e9";
 const { rows: [job] } = await client.query("SELECT request_text, corpus_sha256 FROM jobs WHERE id = $1", [jobId]);
 const { rows: wires } = await client.query(
   `SELECT a.call_index, a.raw_output FROM model_attempts a JOIN phase_reservations r ON a.reservation_id = r.id
@@ -28,10 +28,14 @@ const { rows: wires } = await client.query(
 const { rows: [a40] } = await client.query(
   `SELECT a.raw_output FROM model_attempts a JOIN phase_reservations r ON a.reservation_id = r.id
    WHERE r.job_id = $1 AND a.call_index = 40`, [jobId]);
+const { rows: [a42] } = await client.query(
+  `SELECT a.raw_output FROM model_attempts a JOIN phase_reservations r ON a.reservation_id = r.id
+   WHERE r.job_id = $1 AND a.call_index = 42`, [jobId]);
 const { rows: [a41] } = await client.query(
   `SELECT a.result_json AS output FROM model_attempts a JOIN phase_reservations r ON a.reservation_id = r.id
-   WHERE r.job_id = $1 AND a.call_index = 41`, [jobId]);
-const { rows: [rep] } = await client.query("SELECT plan_json FROM job_repairs WHERE job_id = $1", [jobId]);
+   WHERE r.job_id = $1 AND a.call_index = 43`, [jobId]);
+const { rows: reps } = await client.query("SELECT plan_json FROM job_repairs WHERE job_id = $1 ORDER BY repair_no", [jobId]);
+const rep = reps[1];
 await client.end();
 
 console.log("corpus match:", corpus.manifestSha256 === job.corpus_sha256);
@@ -41,8 +45,9 @@ const sources = assessmentCaseSources(context);
 const draftPrompt = assessmentDraftPrompt(request, corpus);
 const composed = composeAssessmentDraftWire(request, sources, wires[0].raw_output,
   wires.slice(1, 9).map((w) => w.raw_output), wires[9].raw_output);
-const repairedWire = expandRepairPatch(draftPrompt, composed.wire, rep.plan_json, a40.raw_output);
-assertRepairScope(composed.wire, repairedWire, rep.plan_json);
+const wire1 = expandRepairPatch(draftPrompt, composed.wire, reps[0].plan_json, a40.raw_output);
+const repairedWire = expandRepairPatch(draftPrompt, wire1, rep.plan_json, a42.raw_output);
+assertRepairScope(composed.wire, wire1, reps[0].plan_json); assertRepairScope(wire1, repairedWire, rep.plan_json);
 const output = draftPrompt.responseSchema!.parse(repairedWire);
 const draft = parseAssessmentDraft(output, corpus);
 const invalidRefs = validateAssessmentDraft(draft, request, corpus);
