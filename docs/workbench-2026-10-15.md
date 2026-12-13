@@ -2,6 +2,8 @@
 
 Related: issue #4. Base: `4153ad3` (pulled main before implementation). Local Worker `127.0.0.1:8793`, PostgreSQL, local R2/Queue/Workflow; no deployment.
 
+Historical UI and paid-run evidence for the candidates below. See the [current verification record](verification.md) before using these results in a demo.
+
 ## Completed acceptance: supported live disposition replacement
 
 The remaining live acceptance gate passed on job `a02b6048-2c66-49b4-a571-8663842f19fc`, using the retained authorized baseline `0a2b049d-f8f6-4e56-882a-98fda6c0a716`. No implementation change, model retry, generated-output repair, or gate relaxation was needed. Earlier runs below remain historical evidence, not the final acceptance status.

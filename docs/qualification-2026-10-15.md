@@ -2,7 +2,9 @@
 
 Related: [issue #2](https://github.com/Zura1555/memory-bank/issues/2), [issue #3](https://github.com/Zura1555/memory-bank/issues/3).
 
-## Current gate: local checks complete; fresh evaluation failed; latency and isolate memory remain unqualified
+Historical qualification log. “Current,” “final,” and next steps in individual entries refer to their recorded candidates. Start with the [current verification record](verification.md) for demo and qualification status.
+
+## Initial gate: local checks complete; fresh evaluation failed; latency and isolate memory remain unqualified
 
 The original candidate `569a793` accepted a false claim that the explicitly requested sandbox scope was unstated. The captured draft and supported review remain immutable. The replacement contract requires separate request-constraint inventories in drafting and independent review, and withholds a comparison's assessment and dependents when either inventory conflicts with its stated/absent requirement. Exact quotations, original references, eight-case coverage, independent outcome/disposition review, and the four-call assessment/brief workflow remain required.
 
