@@ -68,3 +68,18 @@ export function isPrivateSource(value: unknown): value is PrivateSource {
         && typeof event.state === "string" && Object.hasOwn(uploadStateLabels, event.state) && typeof event.message === "string";
     });
 }
+
+// How an attached file's text is introduced inside a combined Ask request; the browser parses it back to name the file.
+export function attachmentHeading(name: string, textKind: PrivateSource["textKind"]): string {
+  return `Attached new-client context — ${name} (${textKind.replaceAll("_", " ")}; not checked historical evidence):`;
+}
+
+// What a person needs to know about a source: can Ask use it yet, and is it searchable.
+export function uploadReadiness(source: Pick<PrivateSource, "state" | "hasText">): { label: "Reading file…" | "Ready to use" | "Couldn't read"; note: string | null } {
+  if (source.hasText) return { label: "Ready to use", note: source.state === "indexed" ? null : ["pending", "extracting", "indexing"].includes(source.state) ? "Search indexing…" : "Not searchable" };
+  return ["pending", "extracting", "indexing"].includes(source.state) ? { label: "Reading file…", note: null } : { label: "Couldn't read", note: null };
+}
+
+export function savedUntil(source: Pick<PrivateSource, "expiresAt">): string {
+  return `Saved privately in this browser until ${new Date(source.expiresAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+}

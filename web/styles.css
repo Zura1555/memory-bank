@@ -293,6 +293,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .follow-up-form textarea { width: 100%; resize: vertical; }
 .request-thread .thread-recheck-note { margin-block: var(--space-3); color: var(--muted); }
 .request-thread > summary { color: var(--ink); font-size: var(--text-body); font-weight: 750; cursor: pointer; }
+.summary-files { color: var(--muted); font-weight: 550; overflow-wrap: anywhere; }
+.request-files { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.request-files li { min-width: 0; max-width: 100%; }
+.file-chip { display: inline-flex; align-items: center; gap: .35rem; max-width: 100%; padding: .2rem .6rem; border: 1px solid var(--accent-border); border-radius: var(--radius-pill); background: var(--surface); color: var(--accent); font-size: .85em; font-weight: 600; line-height: 1.4; text-decoration: none; vertical-align: middle; }
+.file-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip svg { flex-shrink: 0; }
+a.file-chip:hover { background: var(--accent-pale); }
+span.file-chip { color: var(--muted); border-style: dashed; }
+.quote-from { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .3rem 0; color: var(--muted); font-size: .85rem; font-style: normal; font-weight: 500; }
 .request-thread[open] > summary { margin-bottom: var(--space-4); }
 .request-thread .job-timings { margin: var(--space-3) 0 0; }
 

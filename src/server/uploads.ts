@@ -6,7 +6,7 @@ import { loadCorpus } from "./corpus.ts";
 import { capabilityHash } from "./auth.ts";
 import { HttpFailure } from "./errors.ts";
 import type { Env } from "./env.ts";
-import { UPLOAD_LIMIT, UPLOAD_TEXT_LIMIT, uploadTypes, type PrivateSource, type PrivateSourceDetail, type PrivateSearchMatch } from "../shared/uploads.ts";
+import { attachmentHeading, UPLOAD_LIMIT, UPLOAD_TEXT_LIMIT, uploadTypes, type PrivateSource, type PrivateSourceDetail, type PrivateSearchMatch } from "../shared/uploads.ts";
 
 const RETENTION = 7 * 24 * 60 * 60 * 1000;
 const PROCESS_TIMEOUT = 5 * 60 * 1000;
@@ -401,7 +401,7 @@ export async function attachmentRequest(env: Env, owner: string, request: string
   for (const id of new Set(ids)) {
     const { source } = await stored(env, owner, id);
     if (!source.hasText || !source.text) throw new HttpFailure(409, "UPLOAD_TEXT_NOT_READY");
-    parts.push(`Attached new-client context — ${source.name} (${source.textKind.replaceAll("_", " ")}; not checked historical evidence):\n${source.text}`);
+    parts.push(`${attachmentHeading(source.name, source.textKind)}\n${source.text}`);
   }
   const combined = parts.join("\n\n");
   if (new TextEncoder().encode(combined).byteLength > 16 * 1024) throw new HttpFailure(413, "ATTACHED_REQUEST_TOO_LARGE");

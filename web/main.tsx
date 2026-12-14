@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useEffectEvent, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Dialog } from "@base-ui/react/dialog";
 import { Select } from "@base-ui/react/select";
@@ -48,7 +48,7 @@ import { dispositionChanges } from "../src/ui/lineage";
 import { readLocalJobs, writeLocalJobs, reopenedJobMode, type LocalJob } from "../src/ui/local-jobs";
 import { checkedArtifactRefs } from "../src/ui/checked-sources";
 import { isPassage } from "../src/ui/passage";
-import { refinedRequest } from "../src/ui/request-thread";
+import { attachedFiles, quoteFile, refinedRequest, requestWithoutFiles } from "../src/ui/request-thread";
 import { PrivateUploadsProvider, RequestAttachments, usePrivateUploads } from "./uploads";
 import { SourceLibrary } from "./source-library";
 import { useSourceLookup } from "./source-lookup";
@@ -515,14 +515,37 @@ function claimsFor(ids: string[], claims: ClaimMap): Claim[] {
   });
 }
 
-function StringList({ title, items }: { title: string; items: string[] }) {
+function StringList({ title, items, quotes = false }: { title: string; items: string[]; quotes?: boolean }) {
   if (items.length === 0) return null;
   return (
     <div className="detail-group">
       <h4>{title}</h4>
-      <ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul>
+      <ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}{quotes && <QuoteFrom quotes={[item]} />}</li>)}</ul>
     </div>
   );
+}
+
+// The submitted request, including attached file text, so quotes can name the file they come from.
+const RequestText = createContext("");
+
+function FileChip({ name }: { name: string }) {
+  const uploads = usePrivateUploads();
+  const source = uploads.sources.find((item) => item.name === name);
+  const icon = <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true"><path d="M14 3H6v18h12V7zM14 3v4h4" /></svg>;
+  return source
+    ? <a className="file-chip" href="/?sources" onClick={() => uploads.setFocusedId(source.id)} title={`Open ${name} in Sources`}>{icon}<span>{name}</span></a>
+    : <span className="file-chip" title="No longer saved in this browser">{icon}<span>{name}</span></span>;
+}
+
+function RequestFiles({ request }: { request: string }) {
+  const files = attachedFiles(request);
+  return files.length ? <ul className="request-files" aria-label="Attached files">{files.map((file) => <li key={file.start}><FileChip name={file.name} /></li>)}</ul> : null;
+}
+
+function QuoteFrom({ quotes }: { quotes: string[] }) {
+  const request = useContext(RequestText);
+  const names = [...new Set(quotes.map((quote) => quoteFile(request, quote)).filter((name) => name !== null))];
+  return names.length ? <span className="quote-from">From {names.map((name) => <FileChip key={name} name={name} />)}</span> : null;
 }
 
 function PassageCitations({ refs, sources, onOpen, selected }: {
@@ -569,7 +592,7 @@ function CheckList({ checks, review, sources, inspect }: { checks: Claim[]; revi
   return <ol className="check-list">{checks.map((claim) => {
     const { requirements, text } = checkView(claim, review);
     return <li key={claim.claimId}>
-      {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}
+      {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}{requirements.length > 0 && <QuoteFrom quotes={requirements} />}
       <p>{text}</p>
       <CitedExcerpt refs={claim.sourceRefs} />
       <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
@@ -639,7 +662,7 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
           const claim = claims.get(action.claimId)!;
           const { requirements, text } = checkView(claim, assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId));
           return <li key={action.claimId}>
-            {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}
+            {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}{requirements.length > 0 && <QuoteFrom quotes={requirements} />}
             <p>{text}</p>
             <CitedExcerpt refs={claim.sourceRefs} />
             <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
@@ -696,7 +719,7 @@ function ClaimCard({ claim, inspect, sources, assessmentGoalQuotes }: { claim: C
   if (sources) return (
     <article className={`claim-line claim-line-${claim.kind}`}>
       <Badge tone={claim.kind}>{label(claim.kind)}</Badge>
-      {assessmentGoalQuotes?.length ? <StringList title="Checked assessment answer for" items={assessmentGoalQuotes} /> : null}
+      {assessmentGoalQuotes?.length ? <StringList title="Checked assessment answer for" items={assessmentGoalQuotes} quotes /> : null}
       {claim.kind === "source_fact" ? <blockquote><QuotedText text={claim.text} /></blockquote> : <p>{claim.text}</p>}
       <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
     </article>
@@ -704,9 +727,9 @@ function ClaimCard({ claim, inspect, sources, assessmentGoalQuotes }: { claim: C
   return (
     <article className="claim-card">
       <div className="card-heading"><Badge tone={claim.kind}>{label(claim.kind)}</Badge></div>
-      {assessmentGoalQuotes?.length ? <StringList title="Checked assessment answer for" items={assessmentGoalQuotes} /> : null}
+      {assessmentGoalQuotes?.length ? <StringList title="Checked assessment answer for" items={assessmentGoalQuotes} quotes /> : null}
       <p>{claim.text}</p>
-      <StringList title="Client request excerpts" items={claim.requestQuotes} />
+      <StringList title="Client request excerpts" items={claim.requestQuotes} quotes />
       <SourceLinks refs={claim.sourceRefs} inspect={inspect} />
     </article>
   );
@@ -795,9 +818,9 @@ function AssessmentLineage({ previous, current, inspect }: { previous: PreviousA
       </div>}
       <p className="muted">These compare checked results, not a claim that clarification alone caused a change.</p>
     </> : <p>The recheck has not produced a checked result. The previous result below is historical, not the current recommendation.</p>}
-    <details><summary>Previous checked assessment — read only</summary>
+    <details><summary>Previous checked assessment — read only</summary><RequestText.Provider value={previous.request}>
       <p className="field-hint">Historical only. Expires <time dateTime={previous.expiresAt}>{new Date(previous.expiresAt).toLocaleString()}</time>. Previous work and brief cannot be selected or reused here.</p>
-      <div className="submitted-request"><h4>Previous request</h4><p>{previous.request}</p></div>
+      <div className="submitted-request"><h4>Previous request</h4><p>{requestWithoutFiles(previous.request)}</p><RequestFiles request={previous.request} /></div>
       <p>{assessmentConclusions[visibleConclusion(previous.assessment, previousClaims)]}</p>
       <WithheldNote count={previous.assessment.withheldClaimCount} />
       {previous.assessment.leads.filter((lead) => claimsFor(lead.reasonClaimIds, previousClaims).length > 0).map((lead) => <LeadCard key={lead.caseId} lead={lead} claims={previousClaims} inspect={inspect} />)}
@@ -806,7 +829,7 @@ function AssessmentLineage({ previous, current, inspect }: { previous: PreviousA
       <ul>{previous.assessment.cases.map((item) => <li key={item.caseId} title={item.caseId}>{lookup.caseTitle(item.caseId)}: {label(item.availability)} · Outcome: {label(claimsFor(item.outcomeClaimIds, previousClaims).length ? item.outcome : "unknown")}</li>)}</ul>
       <ComparisonTable rows={previous.assessment.comparisons} claims={previousClaims} inspect={inspect} />
       <ClaimGroup title="Previous checked claims" ids={previous.assessment.claims.map((claim) => claim.claimId)} claims={previousClaims} inspect={inspect} />
-    </details>
+    </RequestText.Provider></details>
   </section>;
 }
 
@@ -1257,7 +1280,7 @@ function WorkCard({
         <p><strong>No recommendation</strong>: being relevant is not enough to reuse this file.</p>
         {review.reasons.map((reason, index) => <div key={index}>
           <p>{label(reason.target)}: {reason.explanation}</p>
-          {reason.requestQuotes.map((quote) => <blockquote key={quote}>{quote}</blockquote>)}
+          {reason.requestQuotes.map((quote) => <blockquote key={quote}>{quote}<QuoteFrom quotes={[quote]} /></blockquote>)}
           <SourceLinks refs={reason.sourceRefs} inspect={inspect} />
         </div>)}
       </section>}
@@ -2172,7 +2195,7 @@ function App({ active }: { active: boolean }) {
   }
 
   return (
-    <EvidenceWorkspace sourceRef={passageRef} onInspect={setPassageRef}>
+    <EvidenceWorkspace sourceRef={passageRef} onInspect={setPassageRef}><RequestText.Provider value={job?.request ?? request}>
       <section className="workflow" aria-labelledby="workflow-title">
         <div className="intro-toolbar">
           <div className="intro">
@@ -2226,7 +2249,7 @@ function App({ active }: { active: boolean }) {
 
         {serviceError && <p role="alert" id="service-error" tabIndex={-1} className="notice notice-error">{serviceError}</p>}
         {step > 1 && request.trim() && <details className="submitted-request request-thread" open={!assessmentAvailable}>
-          <summary>Request and follow-ups</summary>
+          <summary>Request and follow-ups{attachedFiles(job?.request ?? request).length > 0 && <span className="summary-files"> · {attachedFiles(job?.request ?? request).map((file) => file.name).join(", ")}</span>}</summary>
           <div className="submitted-request-top">
             <div>
               <h2 id="conversation-title">Your conversation</h2>
@@ -2239,9 +2262,10 @@ function App({ active }: { active: boolean }) {
             )}
           </div>
           <ol className="request-messages" aria-label="Request messages">
-            {(requestMessages.length ? requestMessages : [{ id: "initial", text: request }]).map((message, index) => <li className="request-message" key={message.id}>
+            {(requestMessages.length ? requestMessages : [{ id: "initial", text: requestWithoutFiles(request) }]).map((message, index) => <li className="request-message" key={message.id}>
               <span className="eyebrow">{index === 0 ? "You · initial request" : `You · follow-up ${index}`}</span>
               <p>{message.text}</p>
+              {index === 0 && <RequestFiles request={job?.request ?? request} />}
             </li>)}
           </ol>
           {requestMessages.length > 1 && <p className="thread-recheck-note" role="status">Earlier findings are superseded. Previous selections and brief were cleared.</p>}
@@ -2517,7 +2541,7 @@ function App({ active }: { active: boolean }) {
           </section>
         )}
       </section>
-    </EvidenceWorkspace>
+    </RequestText.Provider></EvidenceWorkspace>
   );
 }
 

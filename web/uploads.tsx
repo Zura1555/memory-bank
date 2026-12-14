@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useRef, useSt
 import { Button } from "@base-ui/react/button";
 import { Tabs } from "@base-ui/react/tabs";
 import { WorkflowDrawer } from "./workflow-drawer";
-import { isPrivateSource, UPLOAD_LIMIT, uploadAccept, uploadStateLabels, uploadTypes, type PrivateSource, type PrivateSourceDetail } from "../src/shared/uploads";
+import { isPrivateSource, savedUntil, UPLOAD_LIMIT, uploadAccept, uploadReadiness, uploadTypes, type PrivateSource, type PrivateSourceDetail } from "../src/shared/uploads";
 
 const STORAGE_KEY = "memory-bank.uploads.v1";
 interface UploadLibrary {
@@ -13,8 +13,8 @@ interface UploadLibrary {
   focusedId: string | null;
   setFocusedId: (id: string | null) => void;
   refresh: () => Promise<void>;
-  upload: (files: File[]) => Promise<void>;
-  uploadUrl: (url: string) => Promise<void>;
+  upload: (files: File[]) => Promise<string[]>;
+  uploadUrl: (url: string) => Promise<string[]>;
   process: (id: string) => Promise<void>;
   detail: (id: string, signal?: AbortSignal) => Promise<PrivateSourceDetail>;
   download: (source: PrivateSource, open?: boolean) => Promise<void>;
@@ -126,8 +126,9 @@ export function PrivateUploadsProvider({ children }: { children: ReactNode }) {
       await refresh();
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Processing was not confirmed. Choose Process again to try explicitly."); }
   }
-  async function upload(files: File[]): Promise<void> {
-    if (busy.current || !files.length) return;
+  async function upload(files: File[]): Promise<string[]> {
+    const added: string[] = [];
+    if (busy.current || !files.length) return added;
     busy.current = true;
     setError(null);
     try {
@@ -141,13 +142,15 @@ export function PrivateUploadsProvider({ children }: { children: ReactNode }) {
         generation.current++;
         setSources((items) => [source, ...items]);
         setFocusedId(source.id);
+        added.push(source.id);
         await process(source.id);
       }
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Upload failed. Already confirmed files remain in Sources."); }
     finally { busy.current = false; setUploading(null); }
+    return added;
   }
-  async function uploadUrl(url: string): Promise<void> {
-    if (busy.current || !url.trim()) return;
+  async function uploadUrl(url: string): Promise<string[]> {
+    if (busy.current || !url.trim()) return [];
     busy.current = true;
     setError(null);
     try {
@@ -161,8 +164,10 @@ export function PrivateUploadsProvider({ children }: { children: ReactNode }) {
       setSources((items) => [source, ...items]);
       setFocusedId(source.id);
       await process(source.id);
+      return [source.id];
     } catch (failure) { setError(failure instanceof Error ? failure.message : "The URL source could not be saved."); }
     finally { busy.current = false; setUploading(null); }
+    return [];
   }
   const detail = useCallback(async (id: string, signal?: AbortSignal): Promise<PrivateSourceDetail> => {
     const source = await uploadResponse(await fetch(`/api/uploads/${encodeURIComponent(id)}`, { headers: { Authorization: `Bearer ${tokenRef.current}` }, signal }));
@@ -212,7 +217,7 @@ export function usePrivateUploads(): UploadLibrary {
   return library;
 }
 
-export function UploadPicker() {
+export function UploadPicker({ onAdded }: { onAdded?: (ids: string[]) => void }) {
   const library = usePrivateUploads();
   const input = useRef<HTMLInputElement>(null);
   const urlInputId = useId();
@@ -220,16 +225,16 @@ export function UploadPicker() {
   const [dragging, setDragging] = useState(false);
   return <section className="upload-picker" data-dragging={dragging || undefined} aria-label="Add private sources"
     onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
-    onDrop={(event) => { event.preventDefault(); setDragging(false); void library.upload(Array.from(event.dataTransfer.files)); }}>
+    onDrop={(event) => { event.preventDefault(); setDragging(false); void library.upload(Array.from(event.dataTransfer.files)).then(onAdded); }}>
     <svg className="upload-drop-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5" /></svg>
     <div className="upload-picker-heading"><div><strong>Add private files</strong><p>Drop files here or choose from your device.</p></div>
       <Button className="secondary-button" type="button" disabled={Boolean(library.uploading)} onClick={() => input.current?.click()}>Upload files</Button>
-      <input ref={input} className="visually-hidden" type="file" aria-label="Choose private files" accept={uploadAccept} multiple disabled={Boolean(library.uploading)} onChange={(event) => { void library.upload(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ""; }} /></div>
+      <input ref={input} className="visually-hidden" type="file" aria-label="Choose private files" accept={uploadAccept} multiple disabled={Boolean(library.uploading)} onChange={(event) => { void library.upload(Array.from(event.currentTarget.files ?? [])).then(onAdded); event.currentTarget.value = ""; }} /></div>
     <p className="field-hint">DOCX, PDF, PPTX, XLSX, images, UTF-8 Markdown, text and CSV · 25 MiB/file · 20 files at a time.</p>
     <div className="source-url-form" role="group" aria-labelledby={`${urlInputId}-label`}>
       <label id={`${urlInputId}-label`} htmlFor={urlInputId}>Add a webpage or document URL</label>
-      <div><input id={urlInputId} type="url" value={url} onChange={(event) => setUrl(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); void library.uploadUrl(url); } }} placeholder="https://example.com/page" required disabled={Boolean(library.uploading)} />
-        <Button className="secondary-button" type="button" onClick={() => void library.uploadUrl(url)} disabled={Boolean(library.uploading) || !url.trim()}>Save URL</Button></div>
+      <div><input id={urlInputId} type="url" value={url} onChange={(event) => setUrl(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); void library.uploadUrl(url).then(onAdded); } }} placeholder="https://example.com/page" required disabled={Boolean(library.uploading)} />
+        <Button className="secondary-button" type="button" onClick={() => void library.uploadUrl(url).then(onAdded)} disabled={Boolean(library.uploading) || !url.trim()}>Save URL</Button></div>
       <p className="field-hint">Public HTTPS only. The page copy and extracted text stay private and expire after seven days.</p>
     </div>
     <p className="field-hint">Private access is saved only in this browser. Cloudflare stores and processes sources; they never enter the public corpus. Conversion/embedding may use Workers AI. <a href="https://developers.cloudflare.com/workers-ai/platform/data-usage/">Platform data policies</a> govern upstream copies, not this expiry. Do not upload sensitive data.</p>
@@ -273,9 +278,9 @@ function AttachmentReview({ source, onBack }: { source: PrivateSource; onBack: (
       </Tabs.Panel>
       <Tabs.Panel value="details"><dl className="location-list">
         <div><dt>Type / size</dt><dd>{source.name.split(".").pop()?.toUpperCase()} · {(source.size / 1024).toFixed(1)} KiB</dd></div>
-        <div><dt>Status</dt><dd>{uploadStateLabels[source.state]}</dd></div>
+        <div><dt>Status</dt><dd>{uploadReadiness(source).label}{uploadReadiness(source).note && ` · ${uploadReadiness(source).note}`}</dd></div>
         <div><dt>Added</dt><dd>{new Date(source.createdAt).toLocaleString()}</dd></div>
-        <div><dt>Expires</dt><dd>{new Date(source.expiresAt).toLocaleString()}</dd></div>
+        <div><dt>Saved</dt><dd>{savedUntil(source)}</dd></div>
       </dl>{source.error && <p className="notice notice-error">{source.error}</p>}</Tabs.Panel>
     </Tabs.Root>
     <div className="action-row"><Button type="button" className="secondary-button" onClick={() => void library.download(source)}>Download original</Button>
@@ -287,22 +292,32 @@ export function RequestAttachments({ selected, onChange }: { selected: string[];
   const library = usePrivateUploads();
   const [open, setOpen] = useState(false);
   const [reviewId, setReviewId] = useState<string | null>(null);
+  // Files added from this drawer join the request as soon as their text is ready.
+  const [added, setAdded] = useState<string[]>([]);
   const source = library.sources.find((item) => item.id === reviewId);
+  useEffect(() => {
+    const ready = added.filter((id) => library.sources.some((item) => item.id === id && item.hasText));
+    const settled = added.filter((id) => !library.sources.some((item) => item.id === id && uploadReadiness(item).label === "Reading file…"));
+    if (!settled.length) return;
+    setAdded((ids) => ids.filter((id) => !settled.includes(id)));
+    const next = [...selected, ...ready.filter((id) => !selected.includes(id))].slice(0, 5);
+    if (next.length !== selected.length) onChange(next);
+  }, [added, library.sources, selected, onChange]);
   return <section className="request-attachments" aria-label="Request files">
     <WorkflowDrawer open={open} onOpenChange={(next) => { setOpen(next); if (!next) setReviewId(null); }}
       trigger={<Button className="secondary-button attachment-trigger" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m21 11-8 8a6 6 0 0 1-8.5-8.5l8-8a4 4 0 0 1 5.7 5.7l-8 8a2 2 0 0 1-2.8-2.8l7.5-7.5" /></svg>Attach files{selected.length > 0 ? ` (${selected.length}/5)` : ""}</Button>}
-      title="Add files to your request" description="Upload, inspect, and select up to five files as client context. Closing keeps your selections.">
+      title="Add files to your request" description="Files you add here join your request once they are ready. Up to five files; closing keeps your selections.">
       {source ? <AttachmentReview key={source.id} source={source} onBack={() => {
         setReviewId(null);
         // Restore after the drawer's next-frame recovery for the removed Back control.
         requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`[data-review-source="${source.id}"]`)?.focus()));
       }} /> : <>
-        <UploadPicker />
-        {library.sources.length > 0 && <fieldset className="attachment-options"><legend>Include reviewed file text ({selected.length}/5 selected)</legend>
+        <UploadPicker onAdded={(ids) => setAdded((current) => [...current, ...ids])} />
+        {library.sources.length > 0 && <fieldset className="attachment-options"><legend>Files in this request ({selected.length}/5)</legend>
           {library.sources.map((item) => <div className="attachment-option" key={item.id}>
             <label><input type="checkbox" checked={selected.includes(item.id)} disabled={!item.hasText || (!selected.includes(item.id) && selected.length >= 5)}
               onChange={(event) => onChange(event.currentTarget.checked ? [...selected, item.id] : selected.filter((id) => id !== item.id))} />
-              <span>{item.name}<small>{uploadStateLabels[item.state]}{item.hasText ? " · review before using" : " · no extracted text yet"}</small></span></label>
+              <span>{item.name}<small>{uploadReadiness(item).label} · {savedUntil(item)}</small></span></label>
             <Button type="button" className="text-button" data-review-source={item.id} aria-label={`Review ${item.name}`} onClick={() => setReviewId(item.id)}>Review</Button>
           </div>)}
         </fieldset>}
