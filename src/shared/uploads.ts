@@ -74,12 +74,12 @@ export function attachmentHeading(name: string, textKind: PrivateSource["textKin
   return `Attached new-client context — ${name} (${textKind.replaceAll("_", " ")}; not checked historical evidence):`;
 }
 
-// What a person needs to know about a source: can Ask use it yet, and is it searchable.
-export function uploadReadiness(source: Pick<PrivateSource, "state" | "hasText">): { label: "Reading file…" | "Ready to use" | "Couldn't read"; note: string | null } {
-  if (source.hasText) return { label: "Ready to use", note: source.state === "indexed" ? null : ["pending", "extracting", "indexing"].includes(source.state) ? "Search indexing…" : "Not searchable" };
-  return ["pending", "extracting", "indexing"].includes(source.state) ? { label: "Reading file…", note: null } : { label: "Couldn't read", note: null };
+// Whether Ask can use a source yet, in the words people see.
+export function uploadReadiness(source: Pick<PrivateSource, "state" | "hasText">): "Reading file…" | "Ready to use" | "Couldn't read" {
+  if (source.hasText) return "Ready to use";
+  return ["pending", "extracting", "indexing"].includes(source.state) ? "Reading file…" : "Couldn't read";
 }
 
-export function savedUntil(source: Pick<PrivateSource, "expiresAt">): string {
-  return `Saved privately in this browser until ${new Date(source.expiresAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+export function expiryDate(source: Pick<PrivateSource, "expiresAt">): string {
+  return new Date(source.expiresAt).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }

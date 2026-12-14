@@ -7,7 +7,7 @@ export function WorkflowDrawer({ open, onOpenChange, trigger, title, description
   onOpenChange: (open: boolean) => void;
   trigger?: ReactElement;
   title: string;
-  description: string;
+  description?: string;
   finalFocus?: () => HTMLElement | boolean | null;
   children: ReactNode;
 }) {
@@ -18,7 +18,7 @@ export function WorkflowDrawer({ open, onOpenChange, trigger, title, description
       <Drawer.Viewport className="workflow-drawer-viewport">
         <Drawer.Popup className="workflow-drawer" finalFocus={finalFocus}>
           <div className="workflow-drawer-header">
-            <div><Drawer.Title>{title}</Drawer.Title><Drawer.Description className="field-hint">{description}</Drawer.Description></div>
+            <div><Drawer.Title>{title}</Drawer.Title>{description && <Drawer.Description className="field-hint">{description}</Drawer.Description>}</div>
             <Drawer.Close render={<Button className="icon-button" aria-label={`Close ${title.toLowerCase()}`} />}>Close</Drawer.Close>
           </div>
           <Drawer.Content className="workflow-drawer-content">{children}</Drawer.Content>

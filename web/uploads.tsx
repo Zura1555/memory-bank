@@ -1,8 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "@base-ui/react/button";
-import { Tabs } from "@base-ui/react/tabs";
 import { WorkflowDrawer } from "./workflow-drawer";
-import { isPrivateSource, savedUntil, UPLOAD_LIMIT, uploadAccept, uploadReadiness, uploadTypes, type PrivateSource, type PrivateSourceDetail } from "../src/shared/uploads";
+import { expiryDate, isPrivateSource, UPLOAD_LIMIT, uploadAccept, uploadReadiness, uploadTypes, type PrivateSource, type PrivateSourceDetail } from "../src/shared/uploads";
 
 const STORAGE_KEY = "memory-bank.uploads.v1";
 interface UploadLibrary {
@@ -223,21 +222,21 @@ export function UploadPicker({ onAdded }: { onAdded?: (ids: string[]) => void })
   const urlInputId = useId();
   const [url, setUrl] = useState("");
   const [dragging, setDragging] = useState(false);
-  return <section className="upload-picker" data-dragging={dragging || undefined} aria-label="Add private sources"
+  return <section className="upload-picker" data-dragging={dragging || undefined} aria-label="Add files"
     onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
     onDrop={(event) => { event.preventDefault(); setDragging(false); void library.upload(Array.from(event.dataTransfer.files)).then(onAdded); }}>
-    <svg className="upload-drop-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5" /></svg>
-    <div className="upload-picker-heading"><div><strong>Add private files</strong><p>Drop files here or choose from your device.</p></div>
-      <Button className="secondary-button" type="button" disabled={Boolean(library.uploading)} onClick={() => input.current?.click()}>Upload files</Button>
-      <input ref={input} className="visually-hidden" type="file" aria-label="Choose private files" accept={uploadAccept} multiple disabled={Boolean(library.uploading)} onChange={(event) => { void library.upload(Array.from(event.currentTarget.files ?? [])).then(onAdded); event.currentTarget.value = ""; }} /></div>
-    <p className="field-hint">DOCX, PDF, PPTX, XLSX, images, UTF-8 Markdown, text and CSV · 25 MiB/file · 20 files at a time.</p>
-    <div className="source-url-form" role="group" aria-labelledby={`${urlInputId}-label`}>
-      <label id={`${urlInputId}-label`} htmlFor={urlInputId}>Add a webpage or document URL</label>
-      <div><input id={urlInputId} type="url" value={url} onChange={(event) => setUrl(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); void library.uploadUrl(url).then(onAdded); } }} placeholder="https://example.com/page" required disabled={Boolean(library.uploading)} />
-        <Button className="secondary-button" type="button" onClick={() => void library.uploadUrl(url).then(onAdded)} disabled={Boolean(library.uploading) || !url.trim()}>Save URL</Button></div>
-      <p className="field-hint">Public HTTPS only. The page copy and extracted text stay private and expire after seven days.</p>
+    <div className="upload-drop">
+      <svg className="upload-drop-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5" /></svg>
+      <p><strong>Drop files here</strong><small>PDF, Office, images or text · up to 25 MiB</small></p>
+      <Button className="secondary-button" type="button" disabled={Boolean(library.uploading)} onClick={() => input.current?.click()}>Choose files</Button>
+      <input ref={input} className="visually-hidden" type="file" aria-label="Choose files" accept={uploadAccept} multiple disabled={Boolean(library.uploading)} onChange={(event) => { void library.upload(Array.from(event.currentTarget.files ?? [])).then(onAdded); event.currentTarget.value = ""; }} />
     </div>
-    <p className="field-hint">Private access is saved only in this browser. Cloudflare stores and processes sources; they never enter the public corpus. Conversion/embedding may use Workers AI. <a href="https://developers.cloudflare.com/workers-ai/platform/data-usage/">Platform data policies</a> govern upstream copies, not this expiry. Do not upload sensitive data.</p>
+    <div className="source-url-form">
+      <label className="visually-hidden" htmlFor={urlInputId}>Webpage link</label>
+      <input id={urlInputId} type="url" value={url} onChange={(event) => setUrl(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); void library.uploadUrl(url).then(onAdded); } }} placeholder="Or paste a webpage link" required disabled={Boolean(library.uploading)} />
+      <Button className="secondary-button" type="button" onClick={() => void library.uploadUrl(url).then(onAdded)} disabled={Boolean(library.uploading) || !url.trim()}>Add</Button>
+    </div>
+    <p className="upload-privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true"><path d="M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5z" /></svg><span>Private to this browser and deleted after 7 days. Stored and read by <a href="https://developers.cloudflare.com/workers-ai/platform/data-usage/">Cloudflare</a>.</span></p>
     {library.uploading && <p role="status">{library.uploading}</p>}
     {library.error && <p className="notice notice-error" role="alert">{library.error}</p>}
   </section>;
@@ -263,28 +262,16 @@ function AttachmentReview({ source, onBack }: { source: PrivateSource; onBack: (
   return <section className="attachment-review">
     <Button type="button" className="text-button" onClick={onBack}>Back to files</Button>
     <h3 ref={heading} tabIndex={-1}>{source.name}</h3>
-    <p className="field-hint">Private client context, not checked historical evidence. Compare extracted text with the original before selecting it.</p>
-    <Tabs.Root defaultValue="content">
-      <Tabs.List className="workflow-tabs" aria-label="Attachment preview">
-        <Tabs.Tab value="content">Content</Tabs.Tab><Tabs.Tab value="details">Details</Tabs.Tab>
-      </Tabs.List>
-      <Tabs.Panel value="content">
-        {!detail && !error && <p role="status">Loading extracted content…</p>}
-        {error && <p className="notice notice-error" role="alert">{error}</p>}
-        {detail && <>{detail.warning && <p className="notice notice-warning">{detail.warning}</p>}
-          <p className="field-hint">{detail.textKind === "visual_interpretation" ? "Visual interpretation — not audited transcription" : detail.textKind === "native_text" ? "Native extracted text" : "Converted text — extraction may omit visual or embedded meaning"}</p>
-          {detail.text !== null ? <pre className="attachment-text">{detail.text}</pre> : <p className="empty-state">No extracted text is available. Review or process this file in Sources.</p>}
-        </>}
-      </Tabs.Panel>
-      <Tabs.Panel value="details"><dl className="location-list">
-        <div><dt>Type / size</dt><dd>{source.name.split(".").pop()?.toUpperCase()} · {(source.size / 1024).toFixed(1)} KiB</dd></div>
-        <div><dt>Status</dt><dd>{uploadReadiness(source).label}{uploadReadiness(source).note && ` · ${uploadReadiness(source).note}`}</dd></div>
-        <div><dt>Added</dt><dd>{new Date(source.createdAt).toLocaleString()}</dd></div>
-        <div><dt>Saved</dt><dd>{savedUntil(source)}</dd></div>
-      </dl>{source.error && <p className="notice notice-error">{source.error}</p>}</Tabs.Panel>
-    </Tabs.Root>
-    <div className="action-row"><Button type="button" className="secondary-button" onClick={() => void library.download(source)}>Download original</Button>
-      <a href="/?sources" onClick={() => library.setFocusedId(source.id)}>Manage in Sources</a></div>
+    <p className="attachment-meta">{uploadReadiness(source)} · Private until {expiryDate(source)}</p>
+    <div className="action-row">
+      <Button type="button" className="secondary-button" onClick={() => void library.download(source, source.mimeType !== "text/html")}>{source.mimeType === "text/html" ? "Download original" : "Open original"}</Button>
+      <a href="/?sources" onClick={() => library.setFocusedId(source.id)}>Open in Sources</a>
+    </div>
+    {source.error && <p className="notice notice-error">{source.error}</p>}
+    {!detail && !error && <p role="status">Loading text…</p>}
+    {error && <p className="notice notice-error" role="alert">{error}</p>}
+    {detail?.warning && <p className="notice notice-warning">{detail.warning}</p>}
+    {detail && (detail.text !== null ? <pre className="attachment-text">{detail.text}</pre> : <p className="empty-state">{uploadReadiness(source) === "Reading file…" ? "Reading file…" : "No text could be read from this file."}</p>)}
   </section>;
 }
 
@@ -297,7 +284,7 @@ export function RequestAttachments({ selected, onChange }: { selected: string[];
   const source = library.sources.find((item) => item.id === reviewId);
   useEffect(() => {
     const ready = added.filter((id) => library.sources.some((item) => item.id === id && item.hasText));
-    const settled = added.filter((id) => !library.sources.some((item) => item.id === id && uploadReadiness(item).label === "Reading file…"));
+    const settled = added.filter((id) => !library.sources.some((item) => item.id === id && uploadReadiness(item) === "Reading file…"));
     if (!settled.length) return;
     setAdded((ids) => ids.filter((id) => !settled.includes(id)));
     const next = [...selected, ...ready.filter((id) => !selected.includes(id))].slice(0, 5);
@@ -306,23 +293,21 @@ export function RequestAttachments({ selected, onChange }: { selected: string[];
   return <section className="request-attachments" aria-label="Request files">
     <WorkflowDrawer open={open} onOpenChange={(next) => { setOpen(next); if (!next) setReviewId(null); }}
       trigger={<Button className="secondary-button attachment-trigger" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m21 11-8 8a6 6 0 0 1-8.5-8.5l8-8a4 4 0 0 1 5.7 5.7l-8 8a2 2 0 0 1-2.8-2.8l7.5-7.5" /></svg>Attach files{selected.length > 0 ? ` (${selected.length}/5)` : ""}</Button>}
-      title="Add files to your request" description="Files you add here join your request once they are ready. Up to five files; closing keeps your selections.">
+      title="Attach files">
       {source ? <AttachmentReview key={source.id} source={source} onBack={() => {
         setReviewId(null);
         // Restore after the drawer's next-frame recovery for the removed Back control.
         requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`[data-review-source="${source.id}"]`)?.focus()));
       }} /> : <>
         <UploadPicker onAdded={(ids) => setAdded((current) => [...current, ...ids])} />
-        {library.sources.length > 0 && <fieldset className="attachment-options"><legend>Files in this request ({selected.length}/5)</legend>
+        {library.sources.length > 0 && <fieldset className="attachment-options"><legend>Your files</legend>
           {library.sources.map((item) => <div className="attachment-option" key={item.id}>
             <label><input type="checkbox" checked={selected.includes(item.id)} disabled={!item.hasText || (!selected.includes(item.id) && selected.length >= 5)}
               onChange={(event) => onChange(event.currentTarget.checked ? [...selected, item.id] : selected.filter((id) => id !== item.id))} />
-              <span>{item.name}<small>{uploadReadiness(item).label} · {savedUntil(item)}</small></span></label>
+              <span>{item.name}<small>{uploadReadiness(item)} · until {expiryDate(item)}</small></span></label>
             <Button type="button" className="text-button" data-review-source={item.id} aria-label={`Review ${item.name}`} onClick={() => setReviewId(item.id)}>Review</Button>
           </div>)}
         </fieldset>}
-        <p className="field-hint">Selected text is sent to the configured model within the 16 KiB combined request limit. Submitted text follows the job’s seven-day expiry, independently of the file. Files are client context, not checked historical evidence.</p>
-        <a href="/?sources">Manage Sources</a>
       </>}
     </WorkflowDrawer>
     {selected.length > 0 && <ul className="attachment-chips" aria-label="Selected request files">{selected.map((id) => <li key={id}>
