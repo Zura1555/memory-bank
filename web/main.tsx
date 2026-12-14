@@ -1406,7 +1406,10 @@ function BriefCard({ item, claims, inspect, sources, assessment, assessmentClaim
           <p className="eyebrow">{source ? `${source.caseTitle} · version ${item.versionId}` : <>Case {item.caseId} · <span className="token-pill">[{item.versionId}]</span></>}</p>
           <h4>{source?.title ?? `Artifact ${item.artifactId}`}</h4>
         </div>
-        <Badge tone={item.disposition}>{label(item.disposition)}</Badge>
+        <div className="brief-card-heading-actions">
+          <a className="text-button brief-download" href={`/api/evidence/originals/${encodeURIComponent(item.versionId)}`}>Download this version</a>
+          <Badge tone={item.disposition}>{label(item.disposition)}</Badge>
+        </div>
       </header>
       <ol className="brief-sections">
         <li className="brief-section">
@@ -1429,7 +1432,6 @@ function BriefCard({ item, claims, inspect, sources, assessment, assessmentClaim
           </details>
         </li>}
       </ol>
-      <a className="text-button brief-download" href={`/api/evidence/originals/${encodeURIComponent(item.versionId)}`}>Download the exact file version</a>
     </article>
   );
 }
