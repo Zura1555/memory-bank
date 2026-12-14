@@ -609,11 +609,11 @@ function BriefError({ message }: { message: string | null }) {
   return <p ref={element} className="notice notice-error brief-error" role="alert" tabIndex={-1}>{message}</p>;
 }
 
-function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps }: {
+function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps, details }: {
   assessment: AssessmentResult; conclusion: AssessmentConclusion; leads: Lead[];
   startingPoint?: { caseId: string; item: ArtifactAssessment };
   claims: ClaimMap; sources: SourceCatalogEntry[]; caseTitles: Map<string, string>; inspect: InspectPassage;
-  brief?: BriefAction; onRefine: () => void; gaps: string[];
+  brief?: BriefAction; onRefine: () => void; gaps: string[]; details: ReactNode;
 }) {
   const lead = leads[0];
   const review = startingPoint && assessment.artifactReviews.find((item) =>
@@ -636,7 +636,29 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
         : <><a className="primary-button" href="/?sources&add">Add missing source</a><Button className="secondary-button" type="button" onClick={onRefine}>Clarify request</Button></>}
     </div>
   </section>;
-  if (!lead) return outcome || null;
+  // Supporting evidence and optional choices: one disclosure, closed by default.
+  const why = lead && <section className="answer-evidence" aria-labelledby="lead-title">
+    <h4 id="lead-title">Why it fits</h4>
+    <ul className="answer-leads">{leads.slice(0, 3).map((item, index) => <li key={item.caseId}>
+      {index > 0 && <div className="answer-kicker"><strong>{caseTitles.get(item.caseId) ?? label(item.caseId)}</strong><Badge tone={item.state}>{leadStateLabel(item.state)}</Badge></div>}
+      {claimsFor(item.reasonClaimIds, claims).map((claim) => <div className="answer-reason" key={claim.claimId}>
+        {claim.kind === "source_fact" ? <blockquote><QuotedText text={claim.text} /></blockquote> : <p>{claim.text}</p>}
+        <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
+      </div>)}
+    </li>)}</ul>
+  </section>;
+  const disclosure = <details className="answer-details">
+    <summary>Details <span className="muted">{lead ? "Why it fits, passages used, all evidence" : "Evidence and coverage"}</span></summary>
+    <div className="answer-details-body">
+      {why}
+      {brief && <section className="answer-passages" aria-labelledby="passages-title">
+        <h4 id="passages-title">Passages the brief uses</h4>
+        <p>{brief.summary} · <Button className="text-button" type="button" onClick={brief.change}>Change passages</Button></p>
+      </section>}
+      {details}
+    </div>
+  </details>;
+  if (!lead) return outcome ? <>{outcome}{disclosure}</> : null;
 
   return <>{outcome}<section className="checked-answer" aria-label="Recommendation and evidence">
     <header className="answer-verdict">
@@ -645,40 +667,24 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
       <p className="answer-case">{source ? `${source.caseTitle} · Fictional case` : "Fictional case"}</p>
       {adaptations.map((item, index) => <p key={index}>{item.text}</p>)}
     </header>
-    <div className="answer-reading-grid" data-has-checks={assessment.nextActions.length > 0 || undefined}>
-      <section className="answer-evidence" aria-labelledby="lead-title">
-        <h4 id="lead-title">Why it fits</h4>
-        <ul className="answer-leads">{leads.slice(0, 3).map((item, index) => <li key={item.caseId}>
-          {index > 0 && <div className="answer-kicker"><strong>{caseTitles.get(item.caseId) ?? label(item.caseId)}</strong><Badge tone={item.state}>{leadStateLabel(item.state)}</Badge></div>}
-          {claimsFor(item.reasonClaimIds, claims).map((claim) => <div className="answer-reason" key={claim.claimId}>
-            {claim.kind === "source_fact" ? <blockquote><QuotedText text={claim.text} /></blockquote> : <p>{claim.text}</p>}
-            <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
-          </div>)}
-        </li>)}</ul>
-      </section>
-      {assessment.nextActions.length > 0 && <section className="answer-checks" aria-labelledby="next-actions-title">
-        <h4 id="next-actions-title">Verify before reuse</h4>
-        <ol>{assessment.nextActions.map((action) => {
-          const claim = claims.get(action.claimId)!;
-          const { requirements, text } = checkView(claim, assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId));
-          return <li key={action.claimId}>
-            {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}{requirements.length > 0 && <QuoteFrom quotes={requirements} />}
-            <p>{text}</p>
-            <CitedExcerpt refs={claim.sourceRefs} />
-            <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
-          </li>;
-        })}</ol>
-      </section>}
-    </div>
+    {assessment.nextActions.length > 0 && <section className="answer-checks" aria-labelledby="next-actions-title">
+      <h4 id="next-actions-title">Check before reuse <Badge tone="adapt">{`${assessment.nextActions.length} to do`}</Badge></h4>
+      <ol>{assessment.nextActions.map((action) => {
+        const claim = claims.get(action.claimId)!;
+        const { requirements, text } = checkView(claim, assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId));
+        return <li key={action.claimId}>
+          {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}{requirements.length > 0 && <QuoteFrom quotes={requirements} />}
+          <p>{text}</p>
+          <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
+        </li>;
+      })}</ol>
+    </section>}
     {brief && <footer className="answer-next">
-      <div className="answer-next-copy">
-        <p>The brief lists these checks and the change to make, ready to export.</p>
-        <p className="answer-next-selection">{brief.summary} · <Button className="text-button" type="button" onClick={brief.change}>Change</Button></p>
-      </div>
+      <p>The brief carries these checks, the change to make, and the source passages, ready to download.</p>
       <Button className="primary-button" type="button" onClick={brief.make} disabled={!brief.ready || brief.busy}>{brief.busy ? "Starting brief…" : "Make brief"} <span aria-hidden="true">→</span></Button>
       <BriefError message={brief.error} />
     </footer>}
-  </section></>;
+  </section>{disclosure}</>;
 }
 
 function SourceLinks({ refs, inspect, compact = false, previews = false }: { refs: SourceRef[]; inspect: InspectPassage; compact?: boolean; previews?: boolean }) {
@@ -1479,9 +1485,12 @@ function PackExport({ session, expiresAt }: { session: Session; expiresAt: strin
       <p className="field-hint">Includes what to reuse, the change, every check before use, and the exact source excerpts. Original files are linked, not bundled.</p>
     </div>
     <div className="action-row">
-      <button className="primary-button" type="button" disabled={busy || expired} onClick={() => void download("markdown")}>Download Markdown pack</button>
-      <button className="secondary-button" type="button" disabled={busy || expired} onClick={() => void download("json")}>Download JSON manifest</button>
+      <button className="primary-button" type="button" disabled={busy || expired} onClick={() => void download("markdown")}>Download Markdown</button>
     </div>
+    <details className="pack-more">
+      <summary>Other formats</summary>
+      <button className="text-button" type="button" disabled={busy || expired} onClick={() => void download("json")}>Download JSON manifest</button>
+    </details>
     {busy && <p role="status">Preparing the download…</p>}
     {expired && <p role="alert">Job expired. No new export is available; already downloaded packs remain readable offline.</p>}
     {error && <p className="notice notice-error" role="alert">{error}</p>}
@@ -1622,7 +1631,9 @@ function EvidenceWorkspace({ sourceRef, onInspect, children }: {
   </div>;
 }
 
-const stepNames = ["Client request", "Checked examples", "Selected work", "Checked brief"];
+// Choosing passages (screen 3) is an optional part of the answer step, not a step of its own.
+const stepNames = ["Request", "Answer", "Brief"];
+const stepIndex = (step: number) => step <= 1 ? 0 : step <= 3 ? 1 : 2;
 
 const assessmentSteps = [
   ["assembling", "Assembling source evidence"],
@@ -1643,6 +1654,8 @@ function AssessmentProgress({ stage }: { stage?: JobStage }) {
 }
 
 // Authored from public fictional corpus requests, never held-out evaluation requests.
+// The demo's starting example: a short, self-contained request with a known checked answer.
+const featuredRequest = { title: "Adapt a supplier CSV field map", basis: "Cedar Supply", focus: "CSV mapping & reconciliation", tone: "blue" as AvatarTone, request: "Adapt an existing CSV field map for a sandbox import that preserves the exact supplier ID." };
 const suggestedRequests: { title: string; basis: string; focus: string; tone: AvatarTone; request: string }[] = [
   { title: "Load extracted investor records", basis: "Digitization team", focus: "Field map & reconciliation", tone: "blue", request: "Our digitization team needs to load about 1,200 investor records extracted from signed subscription documents into a sandboxed review workspace via a UTF-8 CSV export. Load only records marked active; preserve each source key for reconciliation and report accepted, rejected, and duplicate counts so the client can review the rejection list. What past field-mapping and reconciliation work could help, and what must we verify for this workspace? No production writes are authorized." },
   { title: "Scope QA reviewer access", basis: "Digitization team", focus: "Read-only access, MFA & expiry", tone: "sky", request: "Two external QA reviewers need temporary read-only access to rejected document-extraction rows in a test workspace. Require named accounts, multifactor authentication, an expiry date, and an access log; exclude full investor documents and configuration changes. Find prior scoped-access work and identify unverified lifecycle or audit controls." },
@@ -2040,6 +2053,11 @@ function App({ active }: { active: boolean }) {
     requestAnimationFrame(() => document.getElementById("service-error")?.focus());
   }
 
+  function chooseExample(value: string) {
+    setRequest(value);
+    document.getElementById("client-request")?.focus();
+  }
+
   async function submitRequest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     await createAssessment(request);
@@ -2241,7 +2259,7 @@ function App({ active }: { active: boolean }) {
         </div>
         {step > 1 && <nav className="step-nav" aria-label="Workflow steps">
           <ol>{stepNames.map((name, index) => (
-            <li key={name} className={step === index + 1 ? "step-current" : step > index + 1 ? "step-complete" : ""} aria-current={step === index + 1 ? "step" : undefined}>
+            <li key={name} className={stepIndex(step) === index ? "step-current" : stepIndex(step) > index ? "step-complete" : ""} aria-current={stepIndex(step) === index ? "step" : undefined}>
               <span className="step-number">{index + 1}</span><span>{name}</span>
             </li>
           ))}</ol>
@@ -2325,9 +2343,13 @@ function App({ active }: { active: boolean }) {
             <section className="screen request-suggestions" aria-labelledby="suggestions-title">
               <div className="suggestions-header">
                 <h2 id="suggestions-title">Try an example</h2>
-                <p className="field-hint">Pick a fictional request to fill the form. You can edit it before sending.</p>
+                <p className="field-hint">Fills the form with a fictional request. You can edit it before sending.</p>
               </div>
-              <SuggestionList suggestions={suggestedRequests} onChoose={(value) => { setRequest(value); document.getElementById("client-request")?.focus(); }} />
+              <SuggestionList suggestions={[featuredRequest]} onChoose={chooseExample} />
+              <details className="more-examples">
+                <summary>More examples ({suggestedRequests.length})</summary>
+                <SuggestionList suggestions={suggestedRequests} onChoose={chooseExample} />
+              </details>
               <div className="suggestions-footnote">Just looking? <a href="/?sources">Browse case files</a> or <a href="/?knowledge">read decisions and lessons</a>.</div>
             </section>
           </div>
@@ -2348,9 +2370,7 @@ function App({ active }: { active: boolean }) {
         </section>}
         {step === 2 && (
           <section className="screen" aria-labelledby="examples-title">
-            <div className="screen-heading">
-              <h2 id="examples-title" className="sr-heading">Checked answer</h2>
-            </div>
+            <h2 id="examples-title" className="sr-heading">Checked answer</h2>
             <div className="assessment-layout">
             <section className="current-assessment" aria-labelledby="current-assessment-title">
             <h3 id="current-assessment-title" className="sr-heading">Current assessment</h3>
@@ -2373,7 +2393,8 @@ function App({ active }: { active: boolean }) {
                   make: () => void submitBrief(), busy: submittingBrief, ready: selectionsValid && Boolean(session), error: step === 2 ? briefError : null,
                   summary: briefSummary,
                   change: () => { setBriefError(null); setStep(3); requestAnimationFrame(() => document.getElementById("work-title")?.focus()); },
-                } : undefined} />
+                } : undefined}
+                details={
               <Tabs.Root defaultValue={hasReviewDetails ? "overview" : "coverage"} className="assessment-tabs">
                 <Tabs.List className="workflow-tabs" aria-label="Assessment views">
                   {hasReviewDetails && <Tabs.Tab value="overview">Review details</Tabs.Tab>}
@@ -2444,6 +2465,7 @@ function App({ active }: { active: boolean }) {
                   {assessment.cases.length === 0 ? <p className="empty-state">No checked case records were returned.</p> : <CoverageTable assessment={assessment} claims={assessmentClaims} caseTitles={caseTitles} sources={selectionSources ?? []} inspect={setPassageRef} />}
                 </Tabs.Panel>
               </Tabs.Root>
+                } />
             </>}
             </section>
             </div>
@@ -2454,7 +2476,7 @@ function App({ active }: { active: boolean }) {
         {step === 3 && (
           <section className="screen" aria-labelledby="work-title">
             <div className="screen-heading">
-              <span className="step-kicker">Step 3 of 4</span>
+              <span className="step-kicker">Optional</span>
               <h2 id="work-title" tabIndex={-1}>Change what the brief uses</h2>
               <span className="title-accent-bar" aria-hidden="true" />
               <p>The brief already uses the passages the answer cites. Change them here if you need to.</p>
@@ -2496,7 +2518,7 @@ function App({ active }: { active: boolean }) {
         {step === 4 && (
           <section className="screen" aria-labelledby="brief-title">
             <div className="screen-heading">
-              <span className="step-kicker">Step 4 of 4</span>
+              <span className="step-kicker">Step 3 of 3</span>
               <h2 id="brief-title">Checked brief</h2>
               <span className="title-accent-bar" aria-hidden="true" />
               <p>What to reuse, what to change, and what to check before use, ready to export.</p>
@@ -2537,7 +2559,7 @@ function App({ active }: { active: boolean }) {
                 <div className="fictional-reminder"><Badge tone="fictional">Fictional examples only</Badge><p>Verify checked claims and limits with the client before applying.</p></div>
               </>
             )}
-            <div className="action-row"><button className="secondary-button" type="button" onClick={() => setStep(3)}>Back to selected work</button></div>
+            <div className="action-row"><button className="secondary-button" type="button" onClick={() => setStep(2)}>Back to the answer</button></div>
           </section>
         )}
       </section>
