@@ -605,6 +605,8 @@ function CheckList({ checks, reviewOf, sources, inspect, excerpts = false }: { c
   })}</ol>;
 }
 
+type EvidenceGap = { name: string; where: string; reason: string };
+
 type BriefAction = { make: () => void; change: () => void; summary: string; busy: boolean; ready: boolean; error: string | null };
 
 function BriefError({ message }: { message: string | null }) {
@@ -641,7 +643,7 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
   assessment: AssessmentResult; conclusion: AssessmentConclusion; leads: Lead[];
   startingPoint?: { caseId: string; item: ArtifactAssessment };
   claims: ClaimMap; sources: SourceCatalogEntry[]; caseTitles: Map<string, string>; inspect: InspectPassage;
-  brief?: BriefAction; onRefine: () => void; gaps: string[]; detailTabs: DetailTab[]; expiresAt?: string;
+  brief?: BriefAction; onRefine: () => void; gaps: EvidenceGap[]; detailTabs: DetailTab[]; expiresAt?: string;
 }) {
   const request = useContext(RequestText);
   const lead = leads[0];
@@ -656,13 +658,17 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
     <div role="status"><p className="eyebrow">{complete ? "Review complete" : "Evidence incomplete"}</p>
       <h3>{complete ? "No useful past work found" : "A reliable answer needs more evidence"}</h3>
       <p>{assessmentConclusions[conclusion]}</p>
-      <p>{complete ? "Start from the current requirements, or narrow the request and check again." : "Add the missing source or clarify the requirement, then check again."}</p>
+      {complete && <p>Start from the current requirements, or narrow the request and check again.</p>}
     </div>
-    {!complete && gaps.length > 0 && <div className="outcome-gaps"><h4>What’s missing</h4><ul>{gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul></div>}
+    {!complete && (gaps.length > 0
+      ? <div className="outcome-gaps"><h4>What’s missing</h4><ul>{gaps.map((gap) => <li key={`${gap.where}/${gap.name}/${gap.reason}`}><strong>{gap.name}</strong> <span className="muted">· {gap.where}</span> — {gap.reason}</li>)}</ul></div>
+      : <p className="outcome-gaps">The check didn’t name a missing file. Clarifying the request is the likelier fix.</p>)}
     <div className="action-row outcome-actions">
       {complete
         ? <Button className="primary-button" type="button" onClick={onRefine}>Refine request</Button>
-        : <><a className="primary-button" href="/?sources&add">Add missing source</a><Button className="secondary-button" type="button" onClick={onRefine}>Clarify request</Button></>}
+        : gaps.length > 0
+          ? <><a className="primary-button" href="/?sources&add">{gaps.length === 1 ? `Add “${gaps[0].name}”` : `Add ${gaps.length} missing files`}</a><Button className="secondary-button" type="button" onClick={onRefine}>Clarify request</Button></>
+          : <><Button className="primary-button" type="button" onClick={onRefine}>Clarify request</Button><a className="secondary-button" href="/?sources&add">Add a source</a></>}
     </div>
   </section>;
   // Supporting evidence and optional choices: one disclosure, closed by default.
@@ -2190,13 +2196,14 @@ function App({ active }: { active: boolean }) {
     const list = numbers.length > 1 ? `${numbers.slice(0, -1).join(", ")} and ${numbers.at(-1)}` : `${numbers[0] ?? selection.passageIds.length}`;
     return `${source?.title ?? label(selection.artifactId)} · passage${numbers.length === 1 ? "" : "s"} ${list}`;
   }).join("; ");
-  const evidenceGaps = (assessment?.cases ?? []).flatMap((item) => {
-    const name = caseTitles.get(item.caseId) ?? label(item.caseId);
+  const evidenceGaps: EvidenceGap[] = (assessment?.cases ?? []).flatMap((item) => {
+    const where = caseTitles.get(item.caseId) ?? lookup.caseTitle(item.caseId);
     const missing = item.artifactWork.filter((work) => work.availability === "unavailable")
-      .map((work) => `${name}: ${sourceFor({ caseId: item.caseId, artifactId: work.artifactId, versionId: "" }, [])?.title ?? label(work.artifactId)} ${work.exclusionReasons[0] ? `— ${work.exclusionReasons[0]}` : "is not retained"}`);
+      .map((work) => ({ name: lookup.artifactTitle({ caseId: item.caseId, artifactId: work.artifactId }), where, reason: work.exclusionReasons[0] ?? "not retained" }));
     if (missing.length) return missing;
-    return item.availability === "available" ? [] : [`${name}: ${item.availability === "partial" ? "some files in this case couldn’t be read, so the answer can’t rely on it" : "this case’s files couldn’t be read"}`];
-  }).concat(claimsFor(assessment?.missingEvidenceRequests.map((item) => item.claimId) ?? [], assessmentClaims).map((claim) => claim.text));
+    return item.availability === "available" ? [] : [{ name: `${where} files`, where, reason: item.availability === "partial" ? "some couldn’t be read" : "couldn’t be read" }];
+  }).concat((assessment?.missingEvidenceRequests ?? []).flatMap((item) => claimsFor([item.claimId], assessmentClaims).map((claim) => ({
+    name: lookup.artifactTitle(item), where: caseTitles.get(item.caseId) ?? lookup.caseTitle(item.caseId), reason: claim.text }))));
   function refineRequest() {
     const thread = document.querySelector<HTMLDetailsElement>("details.request-thread");
     if (thread) thread.open = true;
