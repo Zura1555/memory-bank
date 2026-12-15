@@ -615,11 +615,30 @@ function BriefError({ message }: { message: string | null }) {
   return <p ref={element} className="notice notice-error brief-error" role="alert" tabIndex={-1}>{message}</p>;
 }
 
-function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps, details, expiresAt }: {
+type DetailTab = { value: string; count: number; label: string; hint: string; panel: ReactNode };
+
+// Evidence summary: count tiles act as tabs; nothing opens until a tile is chosen, and choosing it again closes it.
+function EvidenceTiles({ tabs }: { tabs: DetailTab[] }) {
+  const [open, setOpen] = useState<string | null>(null);
+  return <Tabs.Root value={open} onValueChange={(value) => setOpen(value as string)} className="evidence-panel">
+    <h3 className="evidence-title">Evidence behind this answer</h3>
+    <Tabs.List className="evidence-tiles" aria-label="Evidence">
+      {tabs.map((tab) => <Tabs.Tab key={tab.value} value={tab.value} className="evidence-tile"
+        onClick={(event) => { if (open === tab.value) { event.preventBaseUIHandler(); setOpen(null); } }}>
+        <span className="evidence-count">{tab.count}</span>
+        <span className="evidence-label">{tab.label}</span>
+        <span className="evidence-hint">{tab.hint}</span>
+      </Tabs.Tab>)}
+    </Tabs.List>
+    {tabs.map((tab) => <Tabs.Panel key={tab.value} value={tab.value} className="evidence-body">{tab.panel}</Tabs.Panel>)}
+  </Tabs.Root>;
+}
+
+function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps, detailTabs, expiresAt }: {
   assessment: AssessmentResult; conclusion: AssessmentConclusion; leads: Lead[];
   startingPoint?: { caseId: string; item: ArtifactAssessment };
   claims: ClaimMap; sources: SourceCatalogEntry[]; caseTitles: Map<string, string>; inspect: InspectPassage;
-  brief?: BriefAction; onRefine: () => void; gaps: string[]; details: ReactNode; expiresAt?: string;
+  brief?: BriefAction; onRefine: () => void; gaps: string[]; detailTabs: DetailTab[]; expiresAt?: string;
 }) {
   const request = useContext(RequestText);
   const lead = leads[0];
@@ -644,8 +663,8 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
     </div>
   </section>;
   // Supporting evidence and optional choices: one disclosure, closed by default.
-  const why = lead && <section className="answer-evidence" aria-labelledby="lead-title">
-    <h4 id="lead-title">Why it fits</h4>
+  const reasons = leads.slice(0, 3).reduce((total, item) => total + claimsFor(item.reasonClaimIds, claims).length, 0);
+  const why = lead && <section className="answer-evidence" aria-label="Why it fits">
     <ul className="answer-leads">{leads.slice(0, 3).map((item, index) => <li key={item.caseId}>
       {index > 0 && <div className="answer-kicker"><strong>{caseTitles.get(item.caseId) ?? label(item.caseId)}</strong><Badge tone={item.state}>{leadStateLabel(item.state)}</Badge></div>}
       {claimsFor(item.reasonClaimIds, claims).map((claim) => <div className="answer-reason" key={claim.claimId}>
@@ -654,13 +673,10 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
       </div>)}
     </li>)}</ul>
   </section>;
-  const disclosure = <details className="answer-details">
-    <summary>Details <span className="muted">{lead ? "Why it fits and all evidence" : "Evidence and coverage"}</span></summary>
-    <div className="answer-details-body">
-      {why}
-      {details}
-    </div>
-  </details>;
+  const disclosure = <div className="answer-details"><EvidenceTiles tabs={[
+    ...(why ? [{ value: "why", count: reasons, label: "Why it fits", hint: "Reasons from past work", panel: why }] : []),
+    ...detailTabs,
+  ]} /></div>;
   if (!lead) return outcome ? <>{outcome}{disclosure}</> : null;
 
   const checks = assessment.nextActions.map((action) => claims.get(action.claimId)!);
@@ -2402,14 +2418,8 @@ function App({ active }: { active: boolean }) {
                   summary: briefSummary,
                   change: () => { setBriefError(null); setStep(3); requestAnimationFrame(() => document.getElementById("work-title")?.focus()); },
                 } : undefined}
-                details={
-              <Tabs.Root defaultValue={hasReviewDetails ? "overview" : "coverage"} className="assessment-tabs">
-                <Tabs.List className="workflow-tabs" aria-label="Assessment views">
-                  {hasReviewDetails && <Tabs.Tab value="overview">Review details</Tabs.Tab>}
-                  <Tabs.Tab value="claims">Supporting claims ({usefulClaims.length})</Tabs.Tab>
-                  <Tabs.Tab value="coverage">Evidence coverage ({assessment.cases.length})</Tabs.Tab>
-                </Tabs.List>
-                {hasReviewDetails && <Tabs.Panel value="overview">
+                detailTabs={[
+                  ...(hasReviewDetails ? [{ value: "overview", count: checkedLeads.slice(0, 3).length + checkedContrasts.length + unrankedComparisons.length, label: "Comparisons", hint: "Source files and contrasts", panel: <>
                 <WithheldNote count={assessment.withheldClaimCount} />
 
                 {(assessment.missingEvidenceRequests.length > 0 || incompleteEvidenceRequests) && <section className="content-section" aria-labelledby="missing-evidence-title">
@@ -2460,20 +2470,18 @@ function App({ active }: { active: boolean }) {
                     {unrankedComparisons.map(([caseId, rows]) => <div key={caseId}><h4 title={caseId}>{lookup.caseTitle(caseId)}</h4><ComparisonTable rows={rows} claims={assessmentClaims} inspect={setPassageRef} /></div>)}
                   </div>
                 </details>}
-                </Tabs.Panel>}
-                <Tabs.Panel value="claims">
+                </> }] : []),
+                  { value: "claims", count: usefulClaims.length, label: "Supporting claims", hint: "Facts and interpretations", panel: <>
                   <p className="field-hint">Claims that support or limit the answer. {assessment.claims.length - usefulClaims.length} routine notes (fictional-source labels and excluded files) are summarised in Evidence coverage.</p>
                   {usefulClaims.length === 0 ? <p className="empty-state">No supporting claims were returned.</p> : (["source_fact", "interpretation", "recommendation"] as const).map((kind) => {
                     const group = usefulClaims.filter((claim) => claim.kind === kind);
                     return group.length > 0 && <section className="claim-group claim-kind-group" key={kind}><h4>{label(kind)}s ({group.length})</h4>
                       <div className="claim-list">{group.map((claim) => <ClaimCard key={claim.claimId} claim={{ ...claim, text: plainClaimText(claim) }} inspect={setPassageRef} sources={selectionSources ?? []} assessmentGoalQuotes={assessmentGoalQuotes.get(claim.claimId)} />)}</div></section>;
                   })}
-                </Tabs.Panel>
-                <Tabs.Panel value="coverage">
-                  {assessment.cases.length === 0 ? <p className="empty-state">No checked case records were returned.</p> : <CoverageTable assessment={assessment} claims={assessmentClaims} caseTitles={caseTitles} sources={selectionSources ?? []} inspect={setPassageRef} />}
-                </Tabs.Panel>
-              </Tabs.Root>
-                } />
+                </> },
+                  { value: "coverage", count: assessment.cases.length, label: "Cases checked", hint: "What each past case covers", panel:
+                  assessment.cases.length === 0 ? <p className="empty-state">No checked case records were returned.</p> : <CoverageTable assessment={assessment} claims={assessmentClaims} caseTitles={caseTitles} sources={selectionSources ?? []} inspect={setPassageRef} /> },
+                ]} />
             </>}
             </section>
             </div>

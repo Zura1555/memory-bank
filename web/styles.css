@@ -1553,3 +1553,26 @@ input[type="checkbox"] {
 .answer-layout > .answer-main > .content-section:first-child { margin-top: 0; }
 .brief-layout .brief-card .brief-section:last-child { padding-bottom: 0; }
 .brief-layout .brief-group + .section-disclosure { margin-top: var(--space-3); }
+/* Evidence: count tiles that open one panel at a time */
+.answer-layout > .answer-details { padding: var(--space-5); }
+.evidence-title { margin: 0 0 var(--space-3); color: var(--ink); font-size: var(--text-title-sm); }
+.evidence-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: var(--space-2); }
+.evidence-tile { display: grid; grid-template-columns: auto 1fr; align-items: baseline; align-content: start; column-gap: var(--space-2); row-gap: 2px; min-height: 4.25rem; padding: var(--space-3) var(--space-4); border: 1px solid var(--card-border); border-radius: var(--radius-card); background: var(--surface); color: var(--ink); font: inherit; text-align: start; cursor: pointer; transition: border-color .15s, background-color .15s; }
+.evidence-tile:hover { border-color: var(--accent-border); background: var(--accent-pale); }
+.evidence-tile[data-active] { border-color: var(--accent); background: var(--accent-pale); box-shadow: inset 0 0 0 1px var(--accent); }
+.evidence-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.evidence-count { grid-row: span 2; color: var(--accent); font-size: 1.6rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+.evidence-label { font-size: var(--text-body); font-weight: 700; }
+.evidence-hint { grid-column: 2; color: var(--muted); font-size: var(--text-xs); }
+.evidence-body { margin-top: var(--space-4); padding-top: var(--space-4); border-top: 1px solid var(--line); min-width: 0; }
+.evidence-body .answer-evidence { padding: 0; }
+@media (max-width: 640px) {
+  .answer-layout > .answer-details { padding: var(--space-4); }
+  .evidence-tiles { grid-template-columns: 1fr 1fr; }
+  .evidence-tile { grid-template-columns: 1fr; min-height: 0; }
+  .evidence-count { grid-row: auto; font-size: 1.35rem; }
+  .evidence-hint { grid-column: 1; }
+}
+.evidence-tile { grid-template-columns: 1fr; align-items: start; }
+.evidence-count { grid-row: auto; margin-bottom: var(--space-1); }
+.evidence-hint { grid-column: 1; }
