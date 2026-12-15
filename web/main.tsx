@@ -633,6 +633,10 @@ function EvidenceTiles({ tabs }: { tabs: DetailTab[] }) {
   </Tabs.Root>;
 }
 
+// Request dimensions in the client's words, for the parts of a request that stay the user's decision when left unstated.
+const dimensionWords = { product_version: "product version", environment: "target environment", scale: "record volume", identity_access: "access rules", recovery_operations: "recovery after a failed run" };
+const listWords = (words: string[]) => words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words.at(-1)}`;
+
 function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps, detailTabs, expiresAt }: {
   assessment: AssessmentResult; conclusion: AssessmentConclusion; leads: Lead[];
   startingPoint?: { caseId: string; item: ArtifactAssessment };
@@ -679,6 +683,7 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
   if (!lead) return outcome ? <>{outcome}{disclosure}</> : null;
 
   const checks = assessment.nextActions.map((action) => claims.get(action.claimId)!);
+  const unstated = (Object.keys(dimensionWords) as (keyof typeof dimensionWords)[]).filter((key) => assessment.requestConstraints[key].length === 0).map((key) => dimensionWords[key]);
   const reviewOf = (claim: Claim) => {
     const action = assessment.nextActions.find((item) => item.claimId === claim.claimId)!;
     return assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId);
@@ -686,15 +691,19 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
   return <>{outcome}<section className="checked-answer answer-layout" aria-label="Recommendation and evidence">
     <div className="answer-main">
       <header className="answer-verdict">
-        <div className="answer-kicker"><Badge tone={lead.state}>{leadStateLabel(lead.state)}</Badge>{outcome && <p className="eyebrow">Checked lead</p>}</div>
-        <h3>{source && startingPoint?.item.disposition ? `${label(startingPoint.item.disposition)}: ${source.title}` : caseTitles.get(lead.caseId) ?? label(lead.caseId)}</h3>
-        <p className="answer-case">{source ? `${source.caseTitle} · Fictional case` : "Fictional case"}</p>
-        {adaptations.map((item, index) => <p key={index}>{item.text}</p>)}
+        <div className="answer-kicker">{outcome ? <Badge tone="partial">Unconfirmed lead</Badge> : <Badge tone={lead.state}>{leadStateLabel(lead.state)}</Badge>}</div>
+        <h3>{source?.caseTitle ?? caseTitles.get(lead.caseId) ?? label(lead.caseId)}</h3>
+        <p className="answer-case">Fictional case · closest past work</p>
       </header>
-      {checks.length > 0 && <section className="answer-checks" aria-labelledby="next-actions-title">
-        <h4 id="next-actions-title">Check before reuse <span className="check-count">{checks.length}</span></h4>
-        <CheckList checks={checks} reviewOf={reviewOf} sources={sources} inspect={inspect} />
-      </section>}
+      <dl className="answer-rows">
+        {source && <div><dt>Reuse</dt><dd><p>{source.title}</p>
+          {review && <PassageCitations refs={review.decision.historicalEvidence} sources={sources} onOpen={inspect} />}</dd></div>}
+        {adaptations.length > 0 && <div><dt>Change</dt><dd>{adaptations.map((item, index) => <p key={index}>{item.text}</p>)}</dd></div>}
+        {checks.length > 0 && <div className="answer-row-verify"><dt id="next-actions-title">Verify <span className="check-count">{checks.length}</span></dt>
+          <dd><section className="answer-checks" aria-labelledby="next-actions-title"><CheckList checks={checks} reviewOf={reviewOf} sources={sources} inspect={inspect} /></section></dd></div>}
+        {unstated.length > 0 && <div className="answer-row-call"><dt>Your call</dt><dd>
+          <p>Your request doesn’t say the {listWords(unstated)}. Past work can’t settle {unstated.length > 1 ? "these" : "this"}; agree {unstated.length > 1 ? "them" : "it"} with the client.</p></dd></div>}
+      </dl>
     </div>
     {brief && <aside className="answer-rail" aria-label="Next step">
       <dl className="rail-facts">
@@ -702,7 +711,7 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
         {attachedFiles(request).length > 0 && <div><dt>Files</dt><dd><RequestFiles request={request} /></dd></div>}
         {expiresAt && <div><dt>Expires</dt><dd><time dateTime={expiresAt}>{new Date(expiresAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</time></dd></div>}
       </dl>
-      <Button className="primary-button" type="button" onClick={brief.make} disabled={!brief.ready || brief.busy}>{brief.busy ? "Starting brief…" : "Make brief"} <span aria-hidden="true">→</span></Button>
+      <Button className={outcome ? "secondary-button" : "primary-button"} type="button" onClick={brief.make} disabled={!brief.ready || brief.busy}>{brief.busy ? "Starting brief…" : "Make brief"} <span aria-hidden="true">→</span></Button>
       <BriefError message={brief.error} />
     </aside>}
     {disclosure}
