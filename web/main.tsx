@@ -573,7 +573,8 @@ function sourceFor(ref: Pick<SourceRef, "caseId" | "artifactId" | "versionId">, 
 function checkView(claim: Claim, review: ArtifactReview | undefined) {
   const requirements = review?.decision.obligations.filter((obligation) => obligation.checkClaimIds.includes(claim.claimId)).map((obligation) => obligation.requirement) ?? [];
   const suffix = ` Verify the exact requirement below for this check's responsibility before use. Current request: ${claim.requestQuotes[0]}`;
-  const text = requirements.length && claim.requestQuotes.length === 1 && claim.text.endsWith(suffix) ? claim.text.slice(0, -suffix.length) : claim.text;
+  const full = requirements.length && claim.requestQuotes.length === 1 && claim.text.endsWith(suffix) ? claim.text.slice(0, -suffix.length) : claim.text;
+  const text = full.replace(/^Before use, (\p{Ll})/u, (_, first: string) => first.toUpperCase());
   return { requirements, text };
 }
 
@@ -596,7 +597,7 @@ function CheckList({ checks, reviewOf, sources, inspect, excerpts = false }: { c
     return <li key={claim.claimId}>
       <span className="check-mark" aria-hidden="true" />
       <div className="check-body">
-        {requirements.length > 0 && <p className="check-title"><span>Requirement</span> “{requirements.join("” · “")}”</p>}
+        {requirements.length > 0 && <p className="check-title">“{requirements.join("” · “")}”</p>}
         <p className="check-text">{text}</p>
         <div className="check-meta"><QuoteFrom quotes={requirements} /><PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} /></div>
         {excerpts && claim.sourceRefs.length > 0 && <details className="check-more"><summary>Excerpt</summary><CitedExcerpt refs={claim.sourceRefs} /></details>}
@@ -670,13 +671,13 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
   return <>{outcome}<section className="checked-answer answer-layout" aria-label="Recommendation and evidence">
     <div className="answer-main">
       <header className="answer-verdict">
-        <div className="answer-kicker"><p className="eyebrow">{outcome ? "Checked lead" : "Recommended starting point"}</p><Badge tone={lead.state}>{leadStateLabel(lead.state)}</Badge></div>
+        <div className="answer-kicker"><Badge tone={lead.state}>{leadStateLabel(lead.state)}</Badge>{outcome && <p className="eyebrow">Checked lead</p>}</div>
         <h3>{source && startingPoint?.item.disposition ? `${label(startingPoint.item.disposition)}: ${source.title}` : caseTitles.get(lead.caseId) ?? label(lead.caseId)}</h3>
         <p className="answer-case">{source ? `${source.caseTitle} · Fictional case` : "Fictional case"}</p>
         {adaptations.map((item, index) => <p key={index}>{item.text}</p>)}
       </header>
       {checks.length > 0 && <section className="answer-checks" aria-labelledby="next-actions-title">
-        <h4 id="next-actions-title">Check before reuse <Badge tone="adapt">{`${checks.length} to do`}</Badge></h4>
+        <h4 id="next-actions-title">Check before reuse <span className="check-count">{checks.length}</span></h4>
         <CheckList checks={checks} reviewOf={reviewOf} sources={sources} inspect={inspect} />
       </section>}
     </div>
@@ -1414,7 +1415,6 @@ function BriefCard({ item, claims, inspect, sources, assessment, assessmentClaim
         </div>
         <div className="brief-card-heading-actions">
           <a className="text-button brief-download" href={`/api/evidence/originals/${encodeURIComponent(item.versionId)}`}>Download this version</a>
-          <Badge tone={item.disposition}>{label(item.disposition)}</Badge>
         </div>
       </header>
       <ol className="brief-sections">
@@ -1428,7 +1428,7 @@ function BriefCard({ item, claims, inspect, sources, assessment, assessmentClaim
           {adaptations.map((adaptation, index) => <p key={index}>{adaptation.text}</p>)}
         </li>}
         <li className="brief-section brief-section-checks">
-          <h5>Check before use {checks.length > 0 && <Badge tone="adapt">{`${checks.length} to do`}</Badge>}</h5>
+          <h5>Check before use {checks.length > 0 && <span className="check-count">{checks.length}</span>}</h5>
           {checks.length ? <CheckList checks={checks} reviewOf={() => review} sources={sources} inspect={inspect} excerpts />
             : <p className="muted">No checks were recorded. That is not a guarantee the work is safe to reuse.</p>}
         </li>
@@ -1490,7 +1490,7 @@ function PackExport({ session, expiresAt }: { session: Session; expiresAt: strin
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" /></svg>
         <h3 id="pack-title">Export this brief</h3>
       </div>
-      <p className="field-hint">Checks, changes and exact excerpts. Original files are linked.</p>
+
     </div>
     <div className="action-row">
       <button className="primary-button" type="button" disabled={busy || expired} onClick={() => void download("markdown")}>Download Markdown</button>
@@ -2526,10 +2526,7 @@ function App({ active }: { active: boolean }) {
         {step === 4 && (
           <section className="screen" aria-labelledby="brief-title">
             <div className="screen-heading">
-              <span className="step-kicker">Step 3 of 3</span>
-              <h2 id="brief-title">Checked brief</h2>
-              <span className="title-accent-bar" aria-hidden="true" />
-              <p>What to reuse, what to change, and what to check before use, ready to export.</p>
+              <h2 id="brief-title" className="visually-hidden">Checked brief</h2>
             </div>
             {(briefState === "queued" || briefState === "running" || briefState === "not_started") && (
               <div className="status-panel" role="status" aria-live="polite">
