@@ -556,9 +556,11 @@ function PassageCitations({ refs, sources, onOpen, selected }: {
   return <ul className="passage-citations" aria-label="Source passages">{[...unique].map(([key, ref], index) => {
     const source = sourceFor(ref, sources);
     const position = source?.passages.findIndex((passage) => passage.passageId === ref.passageId) ?? -1;
-    return <li key={key}><Button className="passage-citation" type="button" onClick={() => onOpen(ref)}
+    const title = source?.title ?? label(ref.artifactId);
+    const name = `Read ${title} · ${position >= 0 ? `passage ${position + 1}` : `excerpt ${index + 1}`}`;
+    return <li key={key}><Button className="passage-citation" type="button" onClick={() => onOpen(ref)} aria-label={name} title={name}
       aria-pressed={selected === undefined ? undefined : Boolean(selected && sourceRefKey(selected) === key)}>
-      <span aria-hidden="true">↗</span> <span>Read {source?.title ?? label(ref.artifactId)} · {position >= 0 ? `passage ${position + 1}` : `excerpt ${index + 1}`}</span>
+      <span className="cite-title">{title}</span><span className="cite-num">¶{position >= 0 ? position + 1 : index + 1}</span>
     </Button></li>;
   })}</ul>;
 }
@@ -588,14 +590,17 @@ function CitedExcerpt({ refs }: { refs: SourceRef[] }) {
   return <blockquote className="check-excerpt"><QuotedText text={passage.excerpt.length > 220 ? `${passage.excerpt.slice(0, passage.excerpt.lastIndexOf(" ", 218)).replace(/[,;:]$/, "")}…` : passage.excerpt} /></blockquote>;
 }
 
-function CheckList({ checks, review, sources, inspect }: { checks: Claim[]; review: ArtifactReview | undefined; sources: SourceCatalogEntry[]; inspect: InspectPassage }) {
+function CheckList({ checks, reviewOf, sources, inspect, excerpts = false }: { checks: Claim[]; reviewOf: (claim: Claim) => ArtifactReview | undefined; sources: SourceCatalogEntry[]; inspect: InspectPassage; excerpts?: boolean }) {
   return <ol className="check-list">{checks.map((claim) => {
-    const { requirements, text } = checkView(claim, review);
+    const { requirements, text } = checkView(claim, reviewOf(claim));
     return <li key={claim.claimId}>
-      {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}{requirements.length > 0 && <QuoteFrom quotes={requirements} />}
-      <p>{text}</p>
-      <CitedExcerpt refs={claim.sourceRefs} />
-      <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
+      <span className="check-mark" aria-hidden="true" />
+      <div className="check-body">
+        {requirements.length > 0 && <p className="check-title"><span>Requirement</span> “{requirements.join("” · “")}”</p>}
+        <p className="check-text">{text}</p>
+        <div className="check-meta"><QuoteFrom quotes={requirements} /><PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} /></div>
+        {excerpts && claim.sourceRefs.length > 0 && <details className="check-more"><summary>Excerpt</summary><CitedExcerpt refs={claim.sourceRefs} /></details>}
+      </div>
     </li>;
   })}</ol>;
 }
@@ -609,12 +614,13 @@ function BriefError({ message }: { message: string | null }) {
   return <p ref={element} className="notice notice-error brief-error" role="alert" tabIndex={-1}>{message}</p>;
 }
 
-function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps, details }: {
+function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, sources, caseTitles, inspect, brief, onRefine, gaps, details, expiresAt }: {
   assessment: AssessmentResult; conclusion: AssessmentConclusion; leads: Lead[];
   startingPoint?: { caseId: string; item: ArtifactAssessment };
   claims: ClaimMap; sources: SourceCatalogEntry[]; caseTitles: Map<string, string>; inspect: InspectPassage;
-  brief?: BriefAction; onRefine: () => void; gaps: string[]; details: ReactNode;
+  brief?: BriefAction; onRefine: () => void; gaps: string[]; details: ReactNode; expiresAt?: string;
 }) {
+  const request = useContext(RequestText);
   const lead = leads[0];
   const review = startingPoint && assessment.artifactReviews.find((item) =>
     item.caseId === startingPoint.caseId && item.artifactId === startingPoint.item.artifactId);
@@ -648,43 +654,43 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
     </li>)}</ul>
   </section>;
   const disclosure = <details className="answer-details">
-    <summary>Details <span className="muted">{lead ? "Why it fits, passages used, all evidence" : "Evidence and coverage"}</span></summary>
+    <summary>Details <span className="muted">{lead ? "Why it fits and all evidence" : "Evidence and coverage"}</span></summary>
     <div className="answer-details-body">
       {why}
-      {brief && <section className="answer-passages" aria-labelledby="passages-title">
-        <h4 id="passages-title">Passages the brief uses</h4>
-        <p>{brief.summary} · <Button className="text-button" type="button" onClick={brief.change}>Change passages</Button></p>
-      </section>}
       {details}
     </div>
   </details>;
   if (!lead) return outcome ? <>{outcome}{disclosure}</> : null;
 
-  return <>{outcome}<section className="checked-answer" aria-label="Recommendation and evidence">
-    <header className="answer-verdict">
-      <div className="answer-kicker"><p className="eyebrow">{outcome ? "Checked lead" : "Recommended starting point"}</p><Badge tone={lead.state}>{leadStateLabel(lead.state)}</Badge></div>
-      <h3>{source && startingPoint?.item.disposition ? `${label(startingPoint.item.disposition)}: ${source.title}` : caseTitles.get(lead.caseId) ?? label(lead.caseId)}</h3>
-      <p className="answer-case">{source ? `${source.caseTitle} · Fictional case` : "Fictional case"}</p>
-      {adaptations.map((item, index) => <p key={index}>{item.text}</p>)}
-    </header>
-    {assessment.nextActions.length > 0 && <section className="answer-checks" aria-labelledby="next-actions-title">
-      <h4 id="next-actions-title">Check before reuse <Badge tone="adapt">{`${assessment.nextActions.length} to do`}</Badge></h4>
-      <ol>{assessment.nextActions.map((action) => {
-        const claim = claims.get(action.claimId)!;
-        const { requirements, text } = checkView(claim, assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId));
-        return <li key={action.claimId}>
-          {requirements.length > 0 && <strong>Requirement: “{requirements.join("” · “")}”</strong>}{requirements.length > 0 && <QuoteFrom quotes={requirements} />}
-          <p>{text}</p>
-          <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} />
-        </li>;
-      })}</ol>
-    </section>}
-    {brief && <footer className="answer-next">
-      <p>The brief carries these checks, the change to make, and the source passages, ready to download.</p>
+  const checks = assessment.nextActions.map((action) => claims.get(action.claimId)!);
+  const reviewOf = (claim: Claim) => {
+    const action = assessment.nextActions.find((item) => item.claimId === claim.claimId)!;
+    return assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId);
+  };
+  return <>{outcome}<section className="checked-answer answer-layout" aria-label="Recommendation and evidence">
+    <div className="answer-main">
+      <header className="answer-verdict">
+        <div className="answer-kicker"><p className="eyebrow">{outcome ? "Checked lead" : "Recommended starting point"}</p><Badge tone={lead.state}>{leadStateLabel(lead.state)}</Badge></div>
+        <h3>{source && startingPoint?.item.disposition ? `${label(startingPoint.item.disposition)}: ${source.title}` : caseTitles.get(lead.caseId) ?? label(lead.caseId)}</h3>
+        <p className="answer-case">{source ? `${source.caseTitle} · Fictional case` : "Fictional case"}</p>
+        {adaptations.map((item, index) => <p key={index}>{item.text}</p>)}
+      </header>
+      {checks.length > 0 && <section className="answer-checks" aria-labelledby="next-actions-title">
+        <h4 id="next-actions-title">Check before reuse <Badge tone="adapt">{`${checks.length} to do`}</Badge></h4>
+        <CheckList checks={checks} reviewOf={reviewOf} sources={sources} inspect={inspect} />
+      </section>}
+    </div>
+    {brief && <aside className="answer-rail" aria-label="Next step">
+      <dl className="rail-facts">
+        <div><dt>Brief uses</dt><dd>{brief.summary} <Button className="text-button" type="button" onClick={brief.change}>Change passages</Button></dd></div>
+        {attachedFiles(request).length > 0 && <div><dt>Files</dt><dd><RequestFiles request={request} /></dd></div>}
+        {expiresAt && <div><dt>Expires</dt><dd><time dateTime={expiresAt}>{new Date(expiresAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</time></dd></div>}
+      </dl>
       <Button className="primary-button" type="button" onClick={brief.make} disabled={!brief.ready || brief.busy}>{brief.busy ? "Starting brief…" : "Make brief"} <span aria-hidden="true">→</span></Button>
       <BriefError message={brief.error} />
-    </footer>}
-  </section>{disclosure}</>;
+    </aside>}
+    {disclosure}
+  </section></>;
 }
 
 function SourceLinks({ refs, inspect, compact = false, previews = false }: { refs: SourceRef[]; inspect: InspectPassage; compact?: boolean; previews?: boolean }) {
@@ -1423,7 +1429,7 @@ function BriefCard({ item, claims, inspect, sources, assessment, assessmentClaim
         </li>}
         <li className="brief-section brief-section-checks">
           <h5>Check before use {checks.length > 0 && <Badge tone="adapt">{`${checks.length} to do`}</Badge>}</h5>
-          {checks.length ? <CheckList checks={checks} review={review} sources={sources} inspect={inspect} />
+          {checks.length ? <CheckList checks={checks} reviewOf={() => review} sources={sources} inspect={inspect} excerpts />
             : <p className="muted">No checks were recorded. That is not a guarantee the work is safe to reuse.</p>}
         </li>
         {evidence.length > 0 && <li className="brief-section">
@@ -1484,7 +1490,7 @@ function PackExport({ session, expiresAt }: { session: Session; expiresAt: strin
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" /></svg>
         <h3 id="pack-title">Export this brief</h3>
       </div>
-      <p className="field-hint">Includes what to reuse, the change, every check before use, and the exact source excerpts. Original files are linked, not bundled.</p>
+      <p className="field-hint">Checks, changes and exact excerpts. Original files are linked.</p>
     </div>
     <div className="action-row">
       <button className="primary-button" type="button" disabled={busy || expired} onClick={() => void download("markdown")}>Download Markdown</button>
@@ -2199,7 +2205,7 @@ function App({ active }: { active: boolean }) {
     const source = sourceFor(selection, selectionSources ?? []);
     const numbers = selection.passageIds.map((id) => (source?.passages.findIndex((passage) => passage.passageId === id) ?? -1) + 1).filter((n) => n > 0).sort((a, b) => a - b);
     const list = numbers.length > 1 ? `${numbers.slice(0, -1).join(", ")} and ${numbers.at(-1)}` : `${numbers[0] ?? selection.passageIds.length}`;
-    return `Brief uses ${source?.title ?? label(selection.artifactId)} · passage${numbers.length === 1 ? "" : "s"} ${list}`;
+    return `${source?.title ?? label(selection.artifactId)} · passage${numbers.length === 1 ? "" : "s"} ${list}`;
   }).join("; ");
   const evidenceGaps = (assessment?.cases ?? []).flatMap((item) => {
     const name = caseTitles.get(item.caseId) ?? label(item.caseId);
@@ -2390,7 +2396,7 @@ function App({ active }: { active: boolean }) {
               <CheckedAnswer assessment={assessment} conclusion={conclusion} leads={checkedLeads}
                 startingPoint={startingPoint}
                 claims={assessmentClaims} sources={selectionSources ?? []} caseTitles={caseTitles} inspect={setPassageRef}
-                gaps={evidenceGaps} onRefine={refineRequest}
+                gaps={evidenceGaps} onRefine={refineRequest} expiresAt={job?.expiresAt}
                 brief={selectableWorkChoices.length ? {
                   make: () => void submitBrief(), busy: submittingBrief, ready: selectionsValid && Boolean(session), error: step === 2 ? briefError : null,
                   summary: briefSummary,
@@ -2536,7 +2542,7 @@ function App({ active }: { active: boolean }) {
             {briefState === "reconciliation_required" && <div className="notice notice-warning" role="alert"><strong>Brief needs operator reconciliation.</strong> {job?.error?.message ?? "The service could not establish the dispatch outcome. No automatic retry was made."}</div>}
             {briefState === "ready" && !job?.brief && pollMode !== "brief" && <div className="notice notice-error" role="alert">The service did not return a supported checked brief. No result is shown.</div>}
             {briefState === "ready" && job?.brief && (
-              <>
+              <div className="answer-layout brief-layout"><div className="answer-main">
                 <WithheldNote count={job.brief.withheldClaimCount} />
                 {(() => {
                   const groups = (["reuse", "adapt", "verify"] as const).map((kind) => ({ kind, items: (job.brief?.[kind] ?? []).filter((item) => claimsFor(item.claimIds, briefClaims).length > 0) }));
@@ -2551,15 +2557,16 @@ function App({ active }: { active: boolean }) {
                     </section>)}
                   </>;
                 })()}
-                {session && job.stage === "ready" && <PackExport key={session.jobId} session={session} expiresAt={job.expiresAt} />}
                 <details className="section-disclosure content-section">
                   <summary><span id="brief-claims-title">All checked brief claims</span><Badge>{`${job.brief.claims.length}`}</Badge></summary>
                   <div className="disclosure-body">
                     {job.brief.claims.length === 0 ? <p className="empty-state">No checked claims were returned.</p> : <div className="claim-list">{job.brief.claims.map((claim) => <ClaimCard key={claim.claimId} claim={claim} inspect={setPassageRef} />)}</div>}
                   </div>
                 </details>
+              </div><aside className="answer-rail" aria-label="Export">
+                {session && job.stage === "ready" && <PackExport key={session.jobId} session={session} expiresAt={job.expiresAt} />}
                 <div className="fictional-reminder"><Badge tone="fictional">Fictional examples only</Badge><p>Verify checked claims and limits with the client before applying.</p></div>
-              </>
+              </aside></div>
             )}
             <div className="action-row"><button className="secondary-button" type="button" onClick={() => setStep(2)}>Back to the answer</button></div>
           </section>
