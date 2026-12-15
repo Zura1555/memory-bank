@@ -1,6 +1,5 @@
-import { createContext, useContext, useEffect, useEffectEvent, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Dialog } from "@base-ui/react/dialog";
 import { Select } from "@base-ui/react/select";
 import { Button } from "@base-ui/react/button";
 import { Field } from "@base-ui/react/field";
@@ -1598,60 +1597,19 @@ function EvidencePassage({ sourceRef, preview = false }: { sourceRef: SourceRef;
 }
 
 
+// Passages open in a right-hand slide-over at every width, so the reader keeps their place in the answer.
 function EvidenceWorkspace({ sourceRef, onInspect, children }: {
   sourceRef: SourceRef | null;
   onInspect: (ref: SourceRef | null) => void;
   children: ReactNode;
 }) {
-  const [desktop, setDesktop] = useState(() => window.matchMedia("(min-width: 1280px)").matches);
-  const pane = useRef<HTMLElement>(null);
-  const open = sourceRef !== null;
-  const closeInspection = useEffectEvent(() => onInspect(null));
-  useEffect(() => {
-    const media = window.matchMedia("(min-width: 1280px)");
-    const update = () => setDesktop(media.matches);
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
-  useEffect(() => {
-    if (!open || !desktop) return;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const panel = pane.current;
-    panel?.focus({ preventScroll: true });
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) {
-        event.preventDefault();
-        closeInspection();
-      }
-    };
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("keydown", escape);
-      if (opener?.isConnected && !opener.closest("[hidden], [inert]")
-        && (panel?.contains(document.activeElement) || document.activeElement === document.body)) {
-        opener.focus({ preventScroll: true });
-      }
-    };
-  }, [sourceRef, open, desktop]);
-  const content = sourceRef && <EvidencePassage key={sourceRefKey(sourceRef)} sourceRef={sourceRef} />;
-  return <div className="evidence-workspace" data-inspecting={open && desktop ? "" : undefined}>
-    <div className="evidence-main">{children}</div>
-    {desktop ? open && <aside className="evidence-pane" aria-label="Source inspection" tabIndex={-1} ref={pane}>
-      <div className="dialog-header"><h2>Exact passage</h2>
-        <button className="icon-button" type="button" onClick={() => onInspect(null)} aria-label="Close passage">Close</button></div>
-      {content}
-    </aside> : <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onInspect(null); }}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="evidence-backdrop" />
-        <Dialog.Popup className="evidence-dialog" aria-modal="true">
-          <div className="dialog-header">
-            <Dialog.Title>Exact passage</Dialog.Title>
-            <Dialog.Close className="icon-button" aria-label="Close passage">Close</Dialog.Close>
-          </div>
-          {content}
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>}
+  const [shown, setShown] = useState(sourceRef);
+  if (sourceRef && sourceRef !== shown) setShown(sourceRef);
+  return <div className="evidence-workspace">
+    {children}
+    <WorkflowDrawer open={sourceRef !== null} onOpenChange={(next) => { if (!next) onInspect(null); }} title="Source passage">
+      {shown && <EvidencePassage key={sourceRefKey(shown)} sourceRef={shown} />}
+    </WorkflowDrawer>
   </div>;
 }
 

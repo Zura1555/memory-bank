@@ -1235,27 +1235,9 @@ input[type="checkbox"] {
 .location-list dt { color: var(--muted); font-weight: 700; overflow-wrap: anywhere; text-transform: capitalize; }
 .location-list dd { margin: 0; overflow-wrap: anywhere; font-weight: 600; color: var(--ink); }
 
-.evidence-workspace, .evidence-main { min-width: 0; }
+.evidence-workspace { min-width: 0; }
 .passage-content strong { font-weight: 800; color: var(--ink); }
 .passage-content code { padding: .08rem .3rem; border-radius: .3rem; background: var(--token-bg); color: var(--token-ink); font-size: .92em; }
-.evidence-pane {
-  min-width: 0;
-  padding: var(--space-5);
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-dialog);
-  background: var(--surface);
-  box-shadow: var(--frame-ring), var(--shadow);
-  overflow-wrap: anywhere;
-}
-.evidence-pane:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-@media (min-width: 1280px) {
-  .evidence-workspace[data-inspecting] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(20rem, 26rem); align-items: start; gap: var(--space-6); }
-  .evidence-pane { position: sticky; top: 1rem; max-height: calc(100dvh - 2rem); margin-top: var(--space-8); overflow-y: auto; overscroll-behavior: contain; }
-  .evidence-workspace[data-inspecting] .assessment-layout,
-  .evidence-workspace[data-inspecting] .step-one-grid,
-  .evidence-workspace[data-inspecting] .card-grid { grid-template-columns: minmax(0, 1fr); }
-  .evidence-workspace[data-inspecting] .source-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
 
 .app-footer {
   display: flex;
@@ -1511,9 +1493,6 @@ input[type="checkbox"] {
 .answer-rail .pack-export-card .primary-button { width: 100%; justify-content: center; }
 .answer-rail .fictional-reminder { flex-direction: column; align-items: flex-start; gap: var(--space-2); margin: 0; padding-top: var(--space-4); border-top: 1px solid var(--line); }
 .brief-layout { margin-top: var(--space-4); }
-.evidence-workspace[data-inspecting] .answer-layout { grid-template-columns: minmax(0, 1fr); }
-.evidence-workspace[data-inspecting] .answer-layout > .answer-rail { grid-column: 1; grid-row: auto; }
-.evidence-workspace[data-inspecting] .answer-rail { position: static; padding: var(--space-4) 0 0; border-inline-start: 0; border-top: 1px solid var(--line); }
 @media (max-width: 1000px) {
   .answer-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .answer-layout > .answer-rail { grid-column: 1; grid-row: auto; }
@@ -1543,7 +1522,6 @@ input[type="checkbox"] {
 .answer-layout > .answer-details { margin-top: var(--space-4); padding-inline: var(--space-5); border: 1px solid var(--card-border); border-radius: var(--radius-panel); background: var(--surface); }
 .brief-layout .brief-card { border-top: 0; padding-top: 0; }
 .brief-layout .brief-group + .brief-group, .brief-layout .section-disclosure { margin-top: var(--space-5); }
-.evidence-workspace[data-inspecting] .answer-layout > .answer-rail { padding: var(--space-4); border: 1px solid var(--accent-border); margin-top: var(--space-4); }
 @media (max-width: 1000px) {
   .answer-layout { gap: var(--space-4); }
   .answer-layout > .answer-main { padding: var(--space-4); }
