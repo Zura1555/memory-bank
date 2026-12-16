@@ -690,6 +690,12 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
 
   const checks = assessment.nextActions.map((action) => claims.get(action.claimId)!);
   const unstated = (Object.keys(dimensionWords) as (keyof typeof dimensionWords)[]).filter((key) => assessment.requestConstraints[key].length === 0).map((key) => dimensionWords[key]);
+  // The past file's own checked record, minus passages "Why it fits" already cites: what that work actually covered.
+  const reasonPassages = new Set(leads.slice(0, 3).flatMap((item) => claimsFor(item.reasonClaimIds, claims)).flatMap((claim) => claim.sourceRefs.map(sourceRefKey)));
+  const covered = review && startingPoint ? claimsFor(startingPoint.item.claimIds, claims).filter((claim) => claim.kind === "source_fact"
+    && claim.sourceRefs.length > 0
+    && claim.sourceRefs.every((ref) => review.decision.historicalEvidence.some((own) => sourceRefKey(own) === sourceRefKey(ref)))
+    && !claim.sourceRefs.some((ref) => reasonPassages.has(sourceRefKey(ref)))) : [];
   const reviewOf = (claim: Claim) => {
     const action = assessment.nextActions.find((item) => item.claimId === claim.claimId)!;
     return assessment.artifactReviews.find((item) => item.caseId === action.caseId && item.artifactId === action.artifactId);
@@ -707,8 +713,13 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
         {adaptations.length > 0 && <div><dt>Change</dt><dd>{adaptations.map((item, index) => <p key={index}>{item.text}</p>)}</dd></div>}
         {checks.length > 0 && <div className="answer-row-verify"><dt id="next-actions-title">Verify <span className="check-count">{checks.length}</span></dt>
           <dd><section className="answer-checks" aria-labelledby="next-actions-title"><CheckList checks={checks} reviewOf={reviewOf} sources={sources} inspect={inspect} /></section></dd></div>}
-        {unstated.length > 0 && <div className="answer-row-call"><dt>Your call</dt><dd>
-          <p>Your request doesn’t say the {listWords(unstated)}. Past work can’t settle {unstated.length > 1 ? "these" : "this"}; agree {unstated.length > 1 ? "them" : "it"} with the client.</p></dd></div>}
+        {(unstated.length > 0 || covered.length > 0) && <div className="answer-row-call"><dt>Your call</dt><dd>
+          {unstated.length > 0 && <p>Your request doesn’t say the {listWords(unstated)}. Past work can’t settle {unstated.length > 1 ? "these" : "this"}; agree {unstated.length > 1 ? "them" : "it"} with the client.</p>}
+          {covered.length > 0 && <div className="call-record">
+            <p className="call-record-lead">{source?.caseTitle ?? "The past work"} covers only what it recorded. Decide whether that holds for your client:</p>
+            {covered.map((claim) => <div key={claim.claimId}><blockquote><QuotedText text={claim.text} /></blockquote>
+              <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} /></div>)}
+          </div>}</dd></div>}
       </dl>
     </div>
     {brief && <aside className="answer-rail" aria-label="Next step">
