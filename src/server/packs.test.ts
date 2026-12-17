@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import type { AssessmentResult, BriefItem, BriefResult, Claim, Selection, SourceRef } from "../shared/protocol.ts";
 import { OPERATION_CHECKS } from "../shared/operations.ts";
+import { plainCheck } from "../shared/plain-words.ts";
 import { assessmentPassageIds, EvidenceUnavailable, loadCorpus, type CorpusManifest, type CorpusSnapshot } from "./corpus.ts";
 import { HttpFailure } from "./errors.ts";
 import type { JobRecord } from "./jobs.ts";
@@ -203,12 +204,15 @@ test("portable exports preserve selected versions, reviewed checks, original has
   }
   assert.ok(pack.blockingQuestions.some((claim) => claim.claimId === "check-2"));
   // Every blocking check is readable as text in the checklist, not only listed by ID.
-  const checklist = md.split("## Check before use")[1].split("## Selected artifact/version inventory")[0];
+  const checklist = md.split("## What to do with each file")[1].split("## Selected artifact/version inventory")[0];
+  // The export uses the brief screen's sections, and fictional-source labels are not offered as record limits.
+  for (const heading of ["#### Reuse", "#### Verify", "#### Your call"]) assert.ok(checklist.includes(heading), heading);
+  assert.ok(!checklist.includes("FICTIONAL SOURCE"));
   const blockingIds = pack.inventory.flatMap((item) => item.blockingClaimIds);
   assert.ok(blockingIds.length > 0);
   for (const id of blockingIds) {
     const claim = pack.blockingQuestions.find((item) => item.claimId === id)!;
-    assert.ok(checklist.includes(claim.text.replace(/[\\`*_{}\[\]()<>#+.!|~\-]/gu, "\\$&").split("\n")[0]), id);
+    assert.ok(checklist.includes((plainCheck(claim.text) ?? claim.text).replace(/[\\`*_{}\[\]()<>#+.!|~\-]/gu, "\\$&").split("\n")[0]), id);
   }
   // All rendered prose, including source excerpts, must be inert Markdown text.
   pack.evidence[0].excerpt = "<script>alert(1)</script> [click](https://evil.example)";

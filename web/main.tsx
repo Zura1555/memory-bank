@@ -45,6 +45,7 @@ import type {
   StartBriefResponse,
 } from "../src/shared/protocol";
 import { dispositionChanges } from "../src/ui/lineage";
+import { checkedAdaptations, checkRequirements, plainCheck, plainWords, recordLimits, recordLimitsLead, unstatedSentence } from "../src/shared/plain-words";
 import { readLocalJobs, writeLocalJobs, reopenedJobMode, type LocalJob } from "../src/ui/local-jobs";
 import { checkedArtifactRefs } from "../src/ui/checked-sources";
 import { isPassage } from "../src/ui/passage";
@@ -569,45 +570,14 @@ function sourceFor(ref: Pick<SourceRef, "caseId" | "artifactId" | "versionId">, 
   return sources.find((item) => item.caseId === ref.caseId && item.artifactId === ref.artifactId && item.versionId === ref.versionId);
 }
 
-// Standard checks in plain words. The checked claim text stays the contract; this only changes what people read.
-const plainChecks: [RegExp, string][] = [
-  [/^Before use, verify the exact client API endpoint/, "Confirm the client’s API endpoint, account, and login access are ready."],
-  [/^Before use, confirm that the current client's exact tenant and endpoint accept/, "Confirm the client’s system accepts this operation and the limits in your request. Until then, treat it as unconfirmed."],
-  [/^Before use, verify result, status, and duplicate-handling/, "Check how results, statuses, and duplicates are handled for this operation."],
-  [/^Before use, verify the deployment environment/, "Confirm with the client which system this runs in and that nothing is written to their live data."],
-  [/^Before use, verify current primary and backup owners/, "Confirm who owns this now, who backs them up, who can decide, and how escalation works."],
-  [/^Before use, block recovery unless the target checkpoint/, "Don’t start recovery until the restart point and how it replays are clear and confirmed."],
-  [/^Before use, verify the requested acceptance criteria/, "Agree the acceptance criteria with the client and watch a new test run. Past test results don’t count."],
-  [/^Before use, verify field identity, filters, and record-identity rules/, "Check the client’s current files to see which field holds the ID and how records are matched."],
-  [/^Before use, verify reconciliation rules/, "Check how mapped records are counted and what results to expect."],
-  [/^Before use, validate current-client feasibility/, "Confirm the client can handle the volume or timing in your request."],
-  [/^Before use, verify the exact identity, granted scope/, "Confirm exactly who gets access, to what, and who approved it."],
-  [/^Before use, verify how access is revoked/, "Confirm how access is removed, and check that it actually is."],
-];
-
-// Generated verdict sentences in plain words, keeping the meaning: past work doesn't prove current fit.
-function plainWords(text: string): string {
-  const limit = " Past work doesn’t prove this will work for your client.";
-  if (/^Conditional Adapt starting material;/.test(text)) return `Usable with changes. Make the changes and run the checks first.${limit}`;
-  if (/^Reuse starting material;/.test(text)) return `Reusable as a starting point.${limit}`;
-  if (/^Verify starting material;/.test(text)) return `Check everything before using this.${limit}`;
-  return text;
-}
-
 // A check claim shown in the user's words: the requirement it covers and the check without the generated boilerplate.
 function checkView(claim: Claim, review: ArtifactReview | undefined) {
-  const requirements = review?.decision.obligations.filter((obligation) => obligation.checkClaimIds.includes(claim.claimId)).map((obligation) => obligation.requirement) ?? [];
+  const requirements = checkRequirements(claim.claimId, review);
   const suffix = ` Verify the exact requirement below for this check's responsibility before use. Current request: ${claim.requestQuotes[0]}`;
   const full = requirements.length && claim.requestQuotes.length === 1 && claim.text.endsWith(suffix) ? claim.text.slice(0, -suffix.length) : claim.text;
-  const plain = plainChecks.find(([pattern]) => pattern.test(claim.text))?.[1];
+  const plain = plainCheck(claim.text);
   const text = plain ?? full.replace(/^Before use, (\p{Ll})/u, (_, first: string) => first.toUpperCase());
   return { requirements, text };
-}
-
-function adaptationsFor(review: ArtifactReview | undefined, claims: ClaimMap) {
-  const adaptationClaims = review?.decision.obligations.flatMap((obligation) => claimsFor(obligation.adaptationClaimIds, claims)) ?? [];
-  return review?.decision.adaptations.filter((item) => adaptationClaims.some((claim) => claim.kind === "recommendation"
-    && claim.text === `Proposed adaptation: ${item.text}${item.requestQuotes.map((quote) => ` Current request: ${quote}`).join("")}`)) ?? [];
 }
 
 // The cited text under a check, so a reader can judge whether it supports the check.
@@ -662,27 +632,18 @@ function EvidenceTiles({ tabs }: { tabs: DetailTab[] }) {
   </Tabs.Root>;
 }
 
-// Request dimensions in the client's words, for the parts of a request that stay the user's decision when left unstated.
-const dimensionWords = { product_version: "product version", environment: "target environment", scale: "record volume", identity_access: "access rules", recovery_operations: "recovery after a failed run" };
-const listWords = (words: string[]) => words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words.at(-1)}`;
-
 // What the user must decide: request details past work can't settle, and the limits of the past file's own record.
 function yourCall({ assessment, leads, claims, review, work, caseTitle, sources, inspect }: {
   assessment: AssessmentResult; leads: Lead[]; claims: ClaimMap; review?: ArtifactReview; work?: ArtifactAssessment;
   caseTitle?: string; sources: SourceCatalogEntry[]; inspect: InspectPassage;
 }): ReactNode {
-  const unstated = (Object.keys(dimensionWords) as (keyof typeof dimensionWords)[]).filter((key) => assessment.requestConstraints[key].length === 0).map((key) => dimensionWords[key]);
-  // The past file's own checked record, minus passages "Why it fits" already cites: what that work actually covered.
-  const reasonPassages = new Set(leads.slice(0, 3).flatMap((item) => claimsFor(item.reasonClaimIds, claims)).flatMap((claim) => claim.sourceRefs.map(sourceRefKey)));
-  const covered = review && work ? claimsFor(work.claimIds, claims).filter((claim) => claim.kind === "source_fact"
-    && claim.sourceRefs.length > 0
-    && claim.sourceRefs.every((ref) => review.decision.historicalEvidence.some((own) => sourceRefKey(own) === sourceRefKey(ref)))
-    && !claim.sourceRefs.some((ref) => reasonPassages.has(sourceRefKey(ref)))) : [];
-  if (unstated.length === 0 && covered.length === 0) return null;
+  const unstated = unstatedSentence(assessment);
+  const covered = recordLimits(leads, claims, review, work);
+  if (!unstated && covered.length === 0) return null;
   return <>
-    {unstated.length > 0 && <p>Your request doesn’t say the {listWords(unstated)}. Past work can’t settle {unstated.length > 1 ? "these" : "this"}; agree {unstated.length > 1 ? "them" : "it"} with the client.</p>}
+    {unstated && <p>{unstated}</p>}
     {covered.length > 0 && <div className="call-record">
-      <p className="call-record-lead">{caseTitle ? `${caseTitle}’s record` : "The past record"} covers only that past work. Decide whether these limits fit your client:</p>
+      <p className="call-record-lead">{recordLimitsLead(caseTitle)}</p>
       {covered.map((claim) => <div key={claim.claimId}><blockquote><QuotedText text={claim.text} /></blockquote>
         <PassageCitations refs={claim.sourceRefs} sources={sources} onOpen={inspect} numbersOnly /></div>)}
     </div>}
@@ -701,7 +662,7 @@ function CheckedAnswer({ assessment, conclusion, leads, startingPoint, claims, s
     item.caseId === startingPoint.caseId && item.artifactId === startingPoint.item.artifactId);
   const source = startingPoint && sources.find((item) => item.caseId === startingPoint.caseId && item.artifactId === startingPoint.item.artifactId
     && review?.decision.historicalEvidence.some((ref) => ref.versionId === item.versionId));
-  const adaptations = adaptationsFor(review, claims);
+  const adaptations = checkedAdaptations(review, claims);
 
   const complete = conclusion === "no_useful_precedent";
   const outcome = conclusion !== "precedent_found" && <section className={`conclusion-panel conclusion-${conclusion}`} aria-label="Checked answer outcome">
@@ -1485,7 +1446,7 @@ function BriefCard({ item, claims, inspect, sources, assessment, assessmentClaim
   // The same checks the export carries as blocking checks for this file.
   const checks = claimsFor([...(work?.blockerClaimIds ?? []), ...(work?.verificationClaimIds ?? [])], assessmentClaims)
     .filter((claim) => claim.sourceRefs.some((ref) => ref.versionId === item.versionId));
-  const adaptations = adaptationsFor(review, assessmentClaims);
+  const adaptations = checkedAdaptations(review, assessmentClaims);
   const call = assessment && yourCall({ assessment, leads: assessment.leads, claims: assessmentClaims, review, work, caseTitle: source?.caseTitle, sources, inspect });
   return (
     <article className="brief-card">

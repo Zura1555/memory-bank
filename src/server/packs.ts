@@ -8,14 +8,15 @@ import { revalidateAssessment, revalidateBrief, withAssessmentConstraintFloor } 
 import { ownedJob, type JobRecord } from "./jobs.ts";
 import { validateSelections } from "./selections.ts";
 import { isSourceHistoryQualification } from "./source-history.ts";
+import { checkedAdaptations, checkRequirements, dispositionLabels, plainCheck, plainWords, recordLimits, recordLimitsLead, unstatedSentence } from "../shared/plain-words.ts";
 
 const identity = (ref: { caseId: string; artifactId: string; versionId: string }) => `${ref.caseId}/${ref.artifactId}/${ref.versionId}`;
-const sectionTitles = { reuse: "Reusable material — checked starting point, not production approval", adapt: "Required adaptations — complete before use", verify: "Unresolved verification — BLOCKED, not approved unchanged reuse" } as const;
+const sectionTitles = { reuse: "Reuse — checked starting point, not approval to go live", adapt: "Usable with changes — make the changes before use", verify: "Verify — BLOCKED until its checks are resolved; don’t reuse as is" } as const;
 const boundaries = [
   "Fictional demonstration data only. This pack is not production approval or an autonomous implementation plan.",
   "Job requests, checked results, and capabilities expire after seven days. New exports require an unexpired owned ready job.",
   "Evidence excerpts below are preserved offline; original bytes are not bundled or modified. Exact-original links are live references, may become unavailable, and are not promised indefinitely. Download and retain originals separately if needed.",
-  "Verify-only material is BLOCKED until its checks are resolved; adaptation recommendations must be completed before use. Observed outcomes do not promise a repeat.",
+  "Verify items are BLOCKED until their checks are resolved; make the changes in Usable with changes items before use. Observed outcomes do not promise a repeat.",
   "Reviewed decision/lesson records are source context, not a new request-specific recommendation. Superseded advice is historical only.",
   "Evidence routes are public within the demo app. Source-level authorization is a separate release gate before confidential real data is used.",
 ];
@@ -30,6 +31,13 @@ export interface PackArtifact extends Selection {
   status: string;
   checklistClaimIds: string[];
   blockingClaimIds: string[];
+  // The same Reuse / Change / Verify / Your call wording the brief screen shows. Checked claims below remain the record.
+  plain: {
+    reuse: string | null;
+    change: string[];
+    verify: { claimId: string; text: string; requestSays: string[]; passageIds: string[] }[];
+    yourCall: { unstated: string | null; recordLead: string; record: { claimId: string; text: string; passageIds: string[] }[] };
+  };
 }
 
 export interface StarterPack {
@@ -136,6 +144,10 @@ export function buildStarterPack(job: JobRecord, corpus: CorpusSnapshot, origin:
   for (const goal of assessmentGoals) includeGoalDependencies(goal.claimId);
   const assessmentGoalClaims = assessment.claims.filter((claim) => assessmentGoalClaimIds.has(claim.claimId));
   const assessmentIds = new Set(assessmentClaims.map((claim) => claim.claimId));
+  const assessmentById = new Map(assessment.claims.map((claim) => [claim.claimId, claim]));
+  const briefById = new Map(claims.map((claim) => [claim.claimId, claim]));
+  const unstated = unstatedSentence(assessment);
+  const recordRefs: SourceRef[] = [];
   const inventory: PackArtifact[] = selections.map((selection) => {
     const { version, artifact } = sourceVersion(corpus, selection.versionId);
     const item = items.find((candidate) => identity(candidate) === identity(selection));
@@ -150,7 +162,27 @@ export function buildStarterPack(job: JobRecord, corpus: CorpusSnapshot, origin:
       status: !item ? "BLOCKED: no complete checked recommendation" : item.disposition === "verify" ? "BLOCKED: unresolved verification" : item.disposition === "adapt" ? "Adaptation required before use" : "Checked reusable starting point; not production approval",
       checklistClaimIds: item?.claimIds.filter((id) => claims.find((claim) => claim.claimId === id)?.kind === "recommendation") ?? [],
       blockingClaimIds,
+      plain: plainSummary(),
     };
+    function plainSummary(): PackArtifact["plain"] {
+      const review = assessment.artifactReviews.find((candidate) => candidate.caseId === selection.caseId && candidate.artifactId === selection.artifactId);
+      const recommendation = item && briefById.get(item.dispositionClaimId);
+      const record = item ? recordLimits(assessment.leads, assessmentById, review, work) : [];
+      recordRefs.push(...record.flatMap((claim) => claim.sourceRefs));
+      return {
+        reuse: recommendation ? plainWords(recommendation.text) : null,
+        change: item ? checkedAdaptations(review, assessmentById).map((adaptation) => adaptation.text) : [],
+        verify: blockingClaimIds.flatMap((id) => assessmentById.get(id) ?? []).map((claim) => ({
+          claimId: claim.claimId, text: plainCheck(claim.text) ?? claim.text,
+          requestSays: checkRequirements(claim.claimId, review), passageIds: claim.sourceRefs.map((ref) => ref.passageId),
+        })),
+        yourCall: {
+          unstated: item ? unstated : null,
+          recordLead: recordLimitsLead(corpus.manifest.cases.find((pastCase) => pastCase.caseId === selection.caseId)?.title),
+          record: record.map((claim) => ({ claimId: claim.claimId, text: claim.text, passageIds: claim.sourceRefs.map((ref) => ref.passageId) })),
+        },
+      };
+    }
   });
   const blockingIds = new Set(inventory.flatMap((item) => item.blockingClaimIds));
   // Retain dependencies of blocking checks, but not unrelated assessment prose.
@@ -163,7 +195,7 @@ export function buildStarterPack(job: JobRecord, corpus: CorpusSnapshot, origin:
   const blockingQuestions = assessmentClaims.filter((claim) => blockingIds.has(claim.claimId));
   const records = knowledgeCards(corpus).filter((record) => record.evidence.length > 0 && record.evidence.every((ref) => selected.has(identity(ref))));
   const refs = new Map<string, SourceRef>();
-  for (const ref of [...claims.flatMap((claim) => claim.sourceRefs), ...assessmentGoalClaims.flatMap((claim) => claim.sourceRefs), ...blockingQuestions.flatMap((claim) => claim.sourceRefs), ...assessmentHistory.flatMap((claim) => claim.sourceRefs), ...records.flatMap((record) => record.evidence)]) refs.set(ref.passageId, ref);
+  for (const ref of [...claims.flatMap((claim) => claim.sourceRefs), ...assessmentGoalClaims.flatMap((claim) => claim.sourceRefs), ...blockingQuestions.flatMap((claim) => claim.sourceRefs), ...assessmentHistory.flatMap((claim) => claim.sourceRefs), ...records.flatMap((record) => record.evidence), ...recordRefs]) refs.set(ref.passageId, ref);
   // Selected passages stay available offline even if their recommendation was withheld.
   for (const selection of selections) for (const passageId of selection.passageIds) refs.set(passageId, { ...selection, passageId });
   const evidence = [...refs.values()].map((ref) => {
@@ -197,14 +229,22 @@ export function starterPackMarkdown(pack: StarterPack): string {
         `Independent review quotations: ${disagreement.reviewQuotes.map(text).join(", ") || "none recorded"}`);
     }
   }
-  // Readable checklist first: the same assessment checks listed by ID in the inventory below.
-  const byId = new Map(pack.blockingQuestions.map((claim) => [claim.claimId, claim]));
-  lines.push("", "## Check before use — not resolved by export");
+  // Readable summary first, in the brief screen's words; the checked claims below remain the record.
+  const passages = (ids: string[]) => ids.map(text).join(", ") || "request only";
+  lines.push("", "## What to do with each file — Reuse, Change, Verify, Your call");
   for (const item of pack.inventory) {
-    const checks = item.blockingClaimIds.flatMap((id) => byId.get(id) ?? []);
-    lines.push("", `### ${text(item.title)} (${text(identity(item))})`);
-    if (!checks.length) lines.push("No checks were recorded for this item. That is not a safety guarantee.");
-    checks.forEach((claim, index) => lines.push(`${index + 1}. ${text(claim.text)} (${text(claim.claimId)}; evidence: ${claim.sourceRefs.map((ref) => text(ref.passageId)).join(", ") || "request only"})`));
+    const { plain } = item;
+    lines.push("", `### ${text(item.title)} (${text(identity(item))}) — ${item.disposition === "withheld" ? "Withheld" : dispositionLabels[item.disposition]}`);
+    lines.push("", "#### Reuse", plain.reuse ? text(plain.reuse) : "No checked recommendation. Don’t reuse this file.");
+    if (plain.change.length) lines.push("", "#### Change", ...plain.change.map((change) => `- ${text(change)}`));
+    lines.push("", "#### Verify — not resolved by export");
+    if (!plain.verify.length) lines.push("No checks were recorded for this item. That is not a safety guarantee.");
+    plain.verify.forEach((check, index) => lines.push(`${index + 1}. ${check.requestSays.length ? `Your request says “${check.requestSays.map(text).join("” · “")}”. ` : ""}${text(check.text)} (${text(check.claimId)}; evidence: ${passages(check.passageIds)})`));
+    if (plain.yourCall.unstated || plain.yourCall.record.length) {
+      lines.push("", "#### Your call");
+      if (plain.yourCall.unstated) lines.push(text(plain.yourCall.unstated));
+      if (plain.yourCall.record.length) lines.push(text(plain.yourCall.recordLead), ...plain.yourCall.record.map((fact) => `> ${text(fact.text.replace(/\s*\n\s*/gu, " "))} (${text(fact.claimId)}; evidence: ${passages(fact.passageIds)})`));
+    }
   }
   lines.push("", "## Selected artifact/version inventory");
   for (const item of pack.inventory) lines.push("", `### ${text(identity(item))}`, text(item.title), text(item.status),
