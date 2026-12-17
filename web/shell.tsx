@@ -117,7 +117,7 @@ export function AppShell({ ask, sources, knowledge, sop }: {
                     <div className="drawer-heading">{brand}<Drawer.Title className="drawer-title">Memory Bank</Drawer.Title><Drawer.Close render={<Button className="icon-button" aria-label="Close navigation" />}>Close</Drawer.Close></div>
                     <Drawer.Description className="muted">Evidence Workbench</Drawer.Description>
                     <Navigation page={view.page} />
-                    <p className="drawer-disclaimer">Fictional evidence · checked before use</p>
+                    <p className="drawer-disclaimer">All case files are fictional examples.</p>
                   </Drawer.Content>
                 </Drawer.Popup>
               </Drawer.Viewport>
@@ -134,7 +134,7 @@ export function AppShell({ ask, sources, knowledge, sop }: {
         {view.page === "knowledge" && knowledge(view.recordId)}
         {view.page === "sop" && sop}
       </main>
-      <footer className="app-footer"><span>Memory Bank</span><span>{demo ? "Runs locally · no model calls · uploads stay private" : "Fictional evidence · checked before use"}</span></footer>
+      <footer className="app-footer"><span>Memory Bank</span><span>{demo ? "Runs locally · no model calls · uploads stay private" : "All case files are fictional examples."}</span></footer>
     </div>
   </div>;
 }

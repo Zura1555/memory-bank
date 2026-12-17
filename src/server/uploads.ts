@@ -413,7 +413,7 @@ export async function processUpload(env: Env, owner: string, id: string): Promis
     await save();
   } catch (error) {
     source.error = error instanceof Error && /^(Cloudflare|TIFF|Document conversion|The (embedding|retained|original)|XML|PPTX)/u.test(error.message)
-      ? error.message : "Processing failed. The original is retained. Choose Process again for an explicit new attempt.";
+      ? error.message : "We saved your file but couldn't finish preparing it. Choose Try again, or delete it and upload it again.";
     activity(source, source.mimeType === "image/tiff" ? "needs_review" : "failed", source.hasText ? "Indexing failed; extracted content remains available." : "Extraction failed; no content was indexed.");
     await save();
   }
