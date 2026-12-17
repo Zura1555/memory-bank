@@ -51,6 +51,9 @@ export interface PhaseCallScheme {
   repair3ReviewIndex: ModelCallIndex;
   draftStages: readonly ModelStage[];
   reviewStage: ModelStage;
+  // Stages a repair review slot may hold: the monolithic review, or for the
+  // assessment the synthesis review composed with unchanged case reviews.
+  repairReviewStages: readonly ModelStage[];
 }
 
 export const ASSESSMENT_CALLS: PhaseCallScheme = {
@@ -63,6 +66,7 @@ export const ASSESSMENT_CALLS: PhaseCallScheme = {
   repair3ReviewIndex: ASSESSMENT_REPAIR3_REVIEW,
   draftStages: ["request_parse", "case_draft", "synthesis_draft", "assessment_draft", "case_review", "synthesis_review", "assessment_review"],
   reviewStage: "assessment_review",
+  repairReviewStages: ["assessment_review", "synthesis_review"],
 };
 export const BRIEF_CALLS: PhaseCallScheme = {
   maxBaseIndex: BRIEF_SYNTHESIS_REVIEW,
@@ -74,6 +78,7 @@ export const BRIEF_CALLS: PhaseCallScheme = {
   repair3ReviewIndex: BRIEF_REPAIR3_REVIEW,
   draftStages: ["brief_draft", "brief_item_draft", "brief_item_review", "brief_synthesis_review", "brief_review"],
   reviewStage: "brief_review",
+  repairReviewStages: ["brief_review"],
 };
 
 export function phaseCallScheme(phase: WorkflowParams["phase"]): PhaseCallScheme {
@@ -181,7 +186,7 @@ async function beginAttempt(
   }
   if (repair) {
     if ((isRepairDraftIndex(callIndex, scheme) && !scheme.draftStages.includes(stage))
-      || (isRepairReviewIndex(callIndex, scheme) && stage !== scheme.reviewStage)) {
+      || (isRepairReviewIndex(callIndex, scheme) && !scheme.repairReviewStages.includes(stage))) {
       throw new ModelCallError("REPAIR_DISPATCH_NOT_ALLOWED", null, false);
     }
   }

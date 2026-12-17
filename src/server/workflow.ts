@@ -378,6 +378,21 @@ async function finishSimplePhase(env: Env, params: WorkflowParams, result: Store
   });
 }
 
+function caseReviewPromptsFor(request: string, corpus: CorpusSnapshot, draft: AssessmentDraft, reviewPrompt: StagePrompt): StagePrompt[] {
+  const partition = assessmentReviewTargetPartition(draft, reviewPrompt.reviewTargets!);
+  const reviewContext = modelCorpus(corpus, assessmentPassageIds(corpus));
+  return draft.cases.map((caseItem, index) => {
+    const caseContext = reviewContext.find((item) => item.caseId === caseItem.caseId);
+    if (!caseContext) throw new Error("ASSESSMENT_REVIEW_COMPOSITION_INVALID");
+    return assessmentCaseReviewPrompt(request, corpus, caseContext, draft, index, partition.caseClaimIds[index]);
+  });
+}
+
+// Everything a case reviewer sees; equal keys mean an identical review input.
+function reviewInputKey(prompt: StagePrompt): string {
+  return JSON.stringify([prompt.instructions, prompt.untrustedData, prompt.reviewTargets]);
+}
+
 async function checkedAssessmentPhase(
   env: Env,
   params: WorkflowParams,
@@ -459,6 +474,8 @@ async function checkedAssessmentPhase(
   };
   const repairBudget = { used: 0 };
   let repairScope: { original: unknown; plan: RepairPlan; pair: number } | null = null;
+  // The exact input and output of every case review the current judgments rest on.
+  let reviewedCases: { key: string; wire: unknown }[] | null = null;
   while (true) {
     let draft: AssessmentDraft | undefined;
     let invalidRefs: Set<string> | undefined;
@@ -481,10 +498,35 @@ async function checkedAssessmentPhase(
       const reviewPrompt = assessmentReviewPrompt(request, corpus, draft);
       await setStage(env, params, "support_review");
       let reviewOutput: StageOutput;
-      if (repairScope) {
-        // The post-repair review re-runs monolithically at the pair's review
-        // slot: the earlier substage indexes already hold cached rows for the
-        // pre-repair draft and cannot re-dispatch against the repaired one.
+      const repairedCasePrompts = repairScope ? caseReviewPromptsFor(request, corpus, draft, reviewPrompt) : null;
+      if (repairScope && reviewedCases && repairedCasePrompts!.length === reviewedCases.length
+        && repairedCasePrompts!.every((prompt, index) => reviewInputKey(prompt) === reviewedCases![index].key)) {
+        // Every case slice the repaired draft would send is byte-identical to
+        // one already reviewed, so those judgments stand. Only the global
+        // outputs changed: re-run the synthesis review at the pair's review
+        // slot and compose it with the existing case reviews.
+        const targets = reviewPrompt.reviewTargets!;
+        const partition = assessmentReviewTargetPartition(draft, targets);
+        reviewAttemptId = await paidStep(
+          env, params, step, `${params.phase}-repair-synthesis-review-${repairScope.pair}`,
+          scheme.repairReviewIndex + 2 * repairScope.pair, "synthesis_review",
+          assessmentSynthesisReviewPrompt(request, corpus, draft, partition.synthesisClaimIds), scheme,
+        );
+        const review = await loadStageAttempt(env, reviewAttemptId);
+        if (review.usage.reportedCostUsd === null) throw new ReconciliationRequired(reviewAttemptId);
+        if (!review.output || review.state !== "complete") throw new GateFailure("INVALID_REVIEW", "Independent review must be complete.");
+        try {
+          reviewOutput = reviewSchema(targets, request).parse(
+            composeAssessmentReviewWire(targets, review.rawOutput, reviewedCases.map((item) => item.wire)),
+          );
+        } catch (error) {
+          if (error instanceof ZodError) throw new Error("ASSESSMENT_REVIEW_COMPOSITION_INVALID");
+          throw error;
+        }
+      } else if (repairScope) {
+        // A repair changed some case slice: the post-repair review re-runs
+        // monolithically at the pair's review slot, because the case review
+        // indexes already hold cached rows for the pre-repair draft.
         reviewAttemptId = await paidStep(
           env, params, step, `${params.phase}-repair-support-review-${repairScope.pair}`,
           scheme.repairReviewIndex + 2 * repairScope.pair, "assessment_review", reviewPrompt, scheme,
@@ -493,18 +535,21 @@ async function checkedAssessmentPhase(
         if (review.usage.reportedCostUsd === null) throw new ReconciliationRequired(reviewAttemptId);
         if (!review.output || review.state !== "complete") throw new GateFailure("INVALID_REVIEW", "Independent review must be complete.");
         reviewOutput = review.output;
+        reviewedCases = null;
       } else {
         const targets = reviewPrompt.reviewTargets!;
         const partition = assessmentReviewTargetPartition(draft, targets);
-        const reviewContext = modelCorpus(corpus, assessmentPassageIds(corpus));
-        const caseReviewPrompts = draft.cases.map((caseItem, index) => {
-          const caseContext = reviewContext.find((item) => item.caseId === caseItem.caseId);
-          if (!caseContext) throw new Error("ASSESSMENT_REVIEW_COMPOSITION_INVALID");
-          return assessmentCaseReviewPrompt(request, corpus, caseContext, draft, index, partition.caseClaimIds[index]);
-        });
-        const caseReviewSettled = await Promise.allSettled(caseReviewPrompts.map((prompt, index) => dispatchSubstage(
-          env, params, step, `${params.phase}-case-review-${index}`, CASE_REVIEW_BASE + index, "case_review", prompt, scheme,
-        )));
+        const caseReviewPrompts = caseReviewPromptsFor(request, corpus, draft, reviewPrompt);
+        // The synthesis review is the recorded review attempt: it sits at
+        // maxBaseIndex and re-classifies the request independently. It reads
+        // only the draft, never a case review, so it dispatches alongside them.
+        const synthesisReviewPrompt = assessmentSynthesisReviewPrompt(request, corpus, draft, partition.synthesisClaimIds);
+        const [synthesisSettled, ...caseReviewSettled] = await Promise.allSettled([
+          dispatchSubstage(env, params, step, `${params.phase}-synthesis-review`, ASSESSMENT_REVIEW, "synthesis_review", synthesisReviewPrompt, scheme),
+          ...caseReviewPrompts.map((prompt, index) => dispatchSubstage(
+            env, params, step, `${params.phase}-case-review-${index}`, CASE_REVIEW_BASE + index, "case_review", prompt, scheme,
+          )),
+        ]);
         const caseReviews: SubstageDraft[] = [];
         for (const [index, settled] of caseReviewSettled.entries()) {
           if (settled.status === "rejected") throw settled.reason;
@@ -512,14 +557,12 @@ async function checkedAssessmentPhase(
             env, params, step, corpus, CASE_REVIEW_BASE + index, "case_review", caseReviewPrompts[index], scheme, settled.value,
           ));
         }
-        // The synthesis review is the recorded review attempt: it sits at
-        // maxBaseIndex and re-classifies the request independently.
-        const synthesisReview = await substageCall(
-          env, params, step, corpus, `${params.phase}-synthesis-review`,
-          ASSESSMENT_REVIEW, "synthesis_review",
-          assessmentSynthesisReviewPrompt(request, corpus, draft, partition.synthesisClaimIds), scheme,
+        if (synthesisSettled.status === "rejected") throw synthesisSettled.reason;
+        const synthesisReview = await settleSubstage(
+          env, params, step, corpus, ASSESSMENT_REVIEW, "synthesis_review", synthesisReviewPrompt, scheme, synthesisSettled.value,
         );
         reviewAttemptId = synthesisReview.attemptId;
+        reviewedCases = caseReviewPrompts.map((prompt, index) => ({ key: reviewInputKey(prompt), wire: caseReviews[index].wire }));
         try {
           reviewOutput = reviewSchema(targets, request).parse(
             composeAssessmentReviewWire(targets, synthesisReview.wire, caseReviews.map((item) => item.wire)),
