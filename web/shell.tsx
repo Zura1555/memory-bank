@@ -7,6 +7,7 @@ import BookOpen01Icon from "@hugeicons/core-free-icons/BookOpen01Icon";
 import FolderLibraryIcon from "@hugeicons/core-free-icons/FolderLibraryIcon";
 import Menu01Icon from "@hugeicons/core-free-icons/Menu01Icon";
 import Message01Icon from "@hugeicons/core-free-icons/Message01Icon";
+import SidebarLeftIcon from "@hugeicons/core-free-icons/SidebarLeftIcon";
 
 type Page = "ask" | "sources" | "knowledge" | "sop";
 const pageLabels: Record<Page, string> = { ask: "Ask", sources: "Sources", knowledge: "Knowledge", sop: "Ask the SOP" };
@@ -29,13 +30,13 @@ function locationView() {
     : { page: query.has("sources") ? "sources" as Page : "ask" as Page, recordId: undefined };
 }
 
-function Navigation({ page }: { page: Page }) {
+function Navigation({ page, collapsed = false }: { page: Page; collapsed?: boolean }) {
   return <NavigationMenu.Root orientation="vertical" aria-label="Primary navigation" className="primary-nav">
     <NavigationMenu.List className="primary-nav-list">
       {destinations.map((item) => <NavigationMenu.Item key={item.page}>
-        <NavigationMenu.Link href={item.href} active={page === item.page} aria-current={page === item.page ? "page" : undefined} className="nav-link">
+        <NavigationMenu.Link href={item.href} title={collapsed ? item.label : undefined} active={page === item.page} aria-current={page === item.page ? "page" : undefined} className="nav-link">
           <HugeiconsIcon icon={item.icon} size={22} strokeWidth={1.5} aria-hidden="true" focusable="false" />
-          <span><span className="nav-label">{item.label}</span><span className="nav-detail">{item.detail}</span></span>
+          <span className={collapsed ? "visually-hidden" : undefined}><span className="nav-label">{item.label}</span><span className="nav-detail">{item.detail}</span></span>
         </NavigationMenu.Link>
       </NavigationMenu.Item>)}
     </NavigationMenu.List>
@@ -50,6 +51,16 @@ export function AppShell({ ask, sources, knowledge, sop }: {
 }) {
   const [view, setView] = useState(locationView);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return !demo && localStorage.getItem("memory-bank.sidebar") === "collapsed"; }
+    catch { return false; }
+  });
+  const sidebarAction = collapsed ? "Expand sidebar" : "Collapse sidebar";
+  function toggleSidebar() {
+    setCollapsed(!collapsed);
+    try { localStorage.setItem("memory-bank.sidebar", collapsed ? "expanded" : "collapsed"); }
+    catch { /* Keep the in-memory preference when storage is blocked. */ }
+  }
   const main = useRef<HTMLElement>(null);
   const navigating = useRef(false);
   const previousLocation = useRef(window.location.href);
@@ -95,15 +106,18 @@ export function AppShell({ ask, sources, knowledge, sop }: {
   }
 
   const brand = <a href="/" className="brand" aria-label="Memory Bank home"><img className="brand-mark" src="/logo.png" width="32" height="32" alt="" /><span className="brand-name">Memory Bank</span></a>;
-  return <div className="app-shell" onClick={navigate}>
+  return <div className="app-shell" data-workspace={!demo || undefined} data-collapsed={collapsed || undefined} onClick={navigate}>
     <a className="skip-link" href="#main-content">Skip to content</a>
-    <aside className="app-sidebar" aria-label="Workspace sidebar">
+    <aside id="workspace-sidebar" className="app-sidebar" aria-label="Workspace sidebar">
       {brand}
-      <Navigation page={view.page} />
+      <Navigation page={view.page} collapsed={collapsed} />
     </aside>
     <div className="app-body">
       <header className="app-header">
         <div className="header-location">
+          {!demo && <Button className="sidebar-toggle" type="button" onClick={toggleSidebar} aria-controls="workspace-sidebar" aria-expanded={!collapsed} aria-label={sidebarAction} title={sidebarAction}>
+            <HugeiconsIcon icon={SidebarLeftIcon} size={18} aria-hidden="true" />
+          </Button>}
           <Drawer.Root open={drawerOpen} onOpenChange={(open) => { if (open) navigating.current = false; setDrawerOpen(open); }}
             onOpenChangeComplete={(open) => { if (!open && navigating.current) main.current?.focus({ preventScroll: true }); }} swipeDirection="left">
             <Drawer.Trigger render={<Button className="icon-button mobile-nav-trigger" aria-label="Open navigation" />}>

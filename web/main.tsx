@@ -7,6 +7,10 @@ import { Input } from "@base-ui/react/input";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { Popover } from "@base-ui/react/popover";
 import { Tabs } from "@base-ui/react/tabs";
+import { HugeiconsIcon } from "@hugeicons/react";
+import Clock01Icon from "@hugeicons/core-free-icons/Clock01Icon";
+import ArrowUpRight01Icon from "@hugeicons/core-free-icons/ArrowUpRight01Icon";
+import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
 import { WorkflowDrawer } from "./workflow-drawer";
 import { AppShell } from "./shell";
 import { SopDemo } from "./sop-demo";
@@ -984,7 +988,7 @@ function CuratedKnowledge({ recordId }: { recordId?: string }) {
   return <section className="knowledge-library" aria-label="Reviewed decisions and lessons">
     <Tabs.Root defaultValue="all" className="knowledge-tabs-root">
       <Tabs.List className="workflow-tabs knowledge-tabs" aria-label="Filter past experience">
-        {groups.map((group) => <Tabs.Tab value={group.value} key={group.value}>{group.label}</Tabs.Tab>)}
+        {groups.map((group) => <Tabs.Tab value={group.value} key={group.value}>{group.label}<span className="tab-count" aria-hidden="true">{group.entries.length}</span></Tabs.Tab>)}
       </Tabs.List>
       {groups.map((group) => <Tabs.Panel value={group.value} key={group.value} className="knowledge-tab-panel">
         {group.entries.length === 0 ? <p className="knowledge-empty">Nothing in this group yet.</p> :
@@ -1675,11 +1679,14 @@ const suggestedRequests: { title: string; basis: string; focus: string; tone: Av
   { title: "Prepare an operator handover", basis: "Ibis Foods", focus: "Runbook & recovery drill", tone: "amber", request: "Prepare a test-environment handover of a nightly inventory import to a primary and backup operator. We need a runbook, escalation contact, recovery procedure, and witnessed recovery exercise. Which past work is useful, and which acceptance gaps remain? Production scheduling is out of scope." },
 ];
 
+const quickExamples = [featuredRequest, ...suggestedRequests.slice(-2)];
+const moreExamples = suggestedRequests.slice(0, -2);
+
 function SuggestionList({ suggestions, onChoose }: { suggestions: typeof suggestedRequests; onChoose: (request: string) => void }) {
   return <div className="suggestion-list">{suggestions.map((suggestion) => <Button key={suggestion.title} type="button" className="suggestion-row" onClick={() => onChoose(suggestion.request)}>
     <AvatarCircle name={suggestion.basis} tone={suggestion.tone} />
     <span className="suggestion-copy"><strong>{suggestion.title}</strong><span>{suggestion.basis}</span><span>{suggestion.focus}</span></span>
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+    <HugeiconsIcon icon={ArrowUpRight01Icon} size={16} aria-hidden="true" />
   </Button>)}</div>;
 }
 
@@ -2227,11 +2234,11 @@ function App({ active }: { active: boolean }) {
         <div className="intro-toolbar">
           <div className="intro">
             <h1 id="workflow-title">{step > 1 ? "Answer for your request" : "Ask about past work"}</h1>
-            {step === 1 && <p>Describe a client request to find relevant examples and see what you can reuse or still need to verify.</p>}
+            {step === 1 && <p className="visually-hidden">Describe a client request to find relevant examples and see what you can reuse or still need to verify.</p>}
           </div>
           <div className="workflow-actions">
             <WorkflowDrawer open={historyOpen && active} onOpenChange={setHistoryOpen}
-              trigger={<Button className="secondary-button" type="button">History &amp; Saved <Badge>{`${localData.entries.length}`}</Badge></Button>}
+              trigger={<Button className="secondary-button" type="button"><HugeiconsIcon icon={Clock01Icon} size={17} aria-hidden="true" />History &amp; Saved {localData.entries.length > 0 && <Badge>{`${localData.entries.length}`}</Badge>}</Button>}
               title="History and Saved" description="Saved on this device only. Items disappear after 7 days. Opening one shows its latest result without running it again.">
               <div className="local-library">
           <div className="local-library-header">
@@ -2319,13 +2326,18 @@ function App({ active }: { active: boolean }) {
             <section className="screen request-composer" aria-labelledby="request-title">
               <form onSubmit={submitRequest} className="request-form">
                 <Field.Root name="request">
-                  <Field.Label htmlFor="client-request" id="request-title">Client request</Field.Label>
+                  <Field.Label className="visually-hidden" htmlFor="client-request" id="request-title">Client request</Field.Label>
                   <Field.Description id="request-hint" className="field-hint">What do you need to deliver? Include any constraints. Leave out sensitive personal data.</Field.Description>
-                  <Field.Control render={<textarea id="client-request" aria-describedby="request-hint request-privacy-summary" rows={5} maxLength={6000} required={!attachmentIds.length} placeholder={attachmentIds.length ? "Say what you need, e.g. “Use the attached file as the client’s request.”" : "Describe your request or pick an example…"} />} value={request} onValueChange={setRequest} />
-                  <span className="request-character-count">{request.length.toLocaleString()} / 6,000</span>
+                  {request.length > 0 && <span className="request-character-count">{request.length.toLocaleString()} / 6,000</span>}
+                  <div className="request-editor">
+                    <Field.Control render={<textarea id="client-request" aria-describedby="request-hint request-privacy-summary" rows={4} maxLength={6000} required={!attachmentIds.length} placeholder={attachmentIds.length ? "Say what you need, e.g. “Use the attached file as the client’s request.”" : "Describe your request or pick an example…"} />} value={request} onValueChange={setRequest} />
+                    <div className="form-submit-row">
+                      <RequestAttachments selected={attachmentIds} onChange={setAttachmentIds} />
+                      <Button className="primary-button" type="submit" disabled={submittingRequest || (!request.trim() && !attachmentIds.length) || attachmentIds.some((id) => !uploads.sources.some((source) => source.id === id && source.hasText)) || !modelInfo}>{submittingRequest ? "Sending request…" : "Find past examples"}<HugeiconsIcon icon={ArrowUpRight01Icon} size={18} aria-hidden="true" /></Button>
+                    </div>
+                  </div>
                 </Field.Root>
-                <RequestAttachments selected={attachmentIds} onChange={setAttachmentIds} />
-                <p id="request-privacy-summary" className="field-hint">Your request goes to an AI model to find matching past work. Memory Bank deletes it after 7 days.</p>
+                <p id="request-privacy-summary" className="field-hint"><HugeiconsIcon icon={Shield01Icon} size={16} aria-hidden="true" />Your request goes to an AI model to find matching past work. Memory Bank deletes it after 7 days.</p>
                 <Popover.Root>
                   <Popover.Trigger render={<Button className="privacy-trigger" type="button" />}>How your data is used <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg></Popover.Trigger>
                   <Popover.Portal><Popover.Positioner side="bottom" align="start" sideOffset={8} className="privacy-positioner"><Popover.Popup className="privacy-popover">
@@ -2344,23 +2356,18 @@ function App({ active }: { active: boolean }) {
                   </Popover.Popup></Popover.Positioner></Popover.Portal>
                 </Popover.Root>
                 {modelInfoError && <p className="notice notice-error" role="alert">Model processing configuration is unavailable. Reload before submitting.</p>}
-                <div className="form-submit-row">
-                  <Button className="primary-button" type="submit" disabled={submittingRequest || (!request.trim() && !attachmentIds.length) || attachmentIds.some((id) => !uploads.sources.some((source) => source.id === id && source.hasText)) || !modelInfo}>{submittingRequest ? "Sending request…" : "Find past examples"}</Button>
-                </div>
               </form>
             </section>
-            <section className="screen request-suggestions" aria-labelledby="suggestions-title">
-              <div className="suggestions-header">
-                <h2 id="suggestions-title">Try an example</h2>
-                <p className="field-hint">Fills the form with a fictional request. You can edit it before sending.</p>
-              </div>
-              <SuggestionList suggestions={[featuredRequest]} onChoose={chooseExample} />
+            <details className="screen request-suggestions">
+              <summary>Try an example</summary>
+              <p className="field-hint">Fills the form with a fictional request. You can edit it before sending.</p>
+              <SuggestionList suggestions={quickExamples} onChoose={chooseExample} />
               <details className="more-examples">
-                <summary>More examples ({suggestedRequests.length})</summary>
-                <SuggestionList suggestions={suggestedRequests} onChoose={chooseExample} />
+                <summary>More examples ({moreExamples.length})</summary>
+                <SuggestionList suggestions={moreExamples} onChoose={chooseExample} />
               </details>
               <div className="suggestions-footnote">Just looking? <a href="/?sources">Browse case files</a> or <a href="/?knowledge">read decisions and lessons</a>.</div>
-            </section>
+            </details>
           </div>
         )}
 

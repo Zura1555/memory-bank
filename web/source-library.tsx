@@ -124,7 +124,7 @@ export function SourceLibrary({ sources, indexStatus, loading, error, onSearchMe
     onKeyDownCapture={() => setPointerMotion(false)}>
     <div className="sources-collection">
       <header className="sources-heading"><h1 id="sources-title" ref={libraryHeading} tabIndex={-1}>Sources</h1>
-        <Button className="secondary-button sources-add" onClick={() => setShowUpload(true)}><Icon name="add" />Add file</Button></header>
+        <Button className={demo ? "secondary-button sources-add" : "primary-button sources-add"} onClick={() => setShowUpload(true)}><Icon name="add" />Add file</Button></header>
       {demo && <SopDemoGuide onAdd={() => setShowUpload(true)} />}
       <div className="sources-toolbar" role="search" aria-label="Filter sources">
         <label className="sources-query"><Icon name="search" /><span className="visually-hidden">Search sources</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search titles, cases, and document text…" /></label>
