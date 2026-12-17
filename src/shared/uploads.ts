@@ -9,9 +9,10 @@ export const uploadTypes: Record<string, string> = {
   gif: "image/gif", bmp: "image/bmp", tif: "image/tiff", tiff: "image/tiff",
 };
 export const uploadAccept = Object.keys(uploadTypes).map((extension) => `.${extension}`).join(",");
-export type UploadState = "pending" | "extracting" | "indexing" | "indexed" | "needs_review" | "failed";
+// text_ready: text was read locally, but no semantic index was built (local SOP demo only).
+export type UploadState = "pending" | "extracting" | "indexing" | "indexed" | "text_ready" | "needs_review" | "failed";
 export const uploadStateLabels: Record<UploadState, string> = {
-  pending: "Pending", extracting: "Extracting", indexing: "Indexing", indexed: "Indexed",
+  pending: "Pending", extracting: "Extracting", indexing: "Indexing", indexed: "Indexed", text_ready: "Text ready",
   needs_review: "Needs review", failed: "Failed",
 };
 export interface PrivateSource {

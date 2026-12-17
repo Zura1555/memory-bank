@@ -115,7 +115,7 @@ export function PrivateUploadsProvider({ children }: { children: ReactNode }) {
       void refresh();
     }, Math.max(0, Math.min(...expiry) - Date.now())) : undefined;
     const poll = sources.some((source) => ["pending", "extracting", "indexing"].includes(source.state))
-      ? window.setInterval(() => { if (!document.hidden) void refresh(); }, 3000) : undefined;
+      ? window.setInterval(() => { if (!document.hidden) void refresh(); }, import.meta.env.VITE_SOP_DEMO ? 1000 : 3000) : undefined;
     return () => { window.clearTimeout(timer); window.clearInterval(poll); };
   }, [sources, refresh]);
 
@@ -227,16 +227,16 @@ export function UploadPicker({ onAdded }: { onAdded?: (ids: string[]) => void })
     onDrop={(event) => { event.preventDefault(); setDragging(false); void library.upload(Array.from(event.dataTransfer.files)).then(onAdded); }}>
     <div className="upload-drop">
       <svg className="upload-drop-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5" /></svg>
-      <p><strong>Drop files here</strong><small>PDF, Office, images or text · up to 25 MiB</small></p>
+      <p><strong>Drop files here</strong><small>{import.meta.env.VITE_SOP_DEMO ? "PDF with selectable text · up to 25 MiB" : "PDF, Office, images or text · up to 25 MiB"}</small></p>
       <Button className="secondary-button" type="button" disabled={Boolean(library.uploading)} onClick={() => input.current?.click()}>Choose files</Button>
       <input ref={input} className="visually-hidden" type="file" aria-label="Choose files" accept={uploadAccept} multiple disabled={Boolean(library.uploading)} onChange={(event) => { void library.upload(Array.from(event.currentTarget.files ?? [])).then(onAdded); event.currentTarget.value = ""; }} />
     </div>
-    <div className="source-url-form">
+    {!import.meta.env.VITE_SOP_DEMO && <div className="source-url-form">
       <label className="visually-hidden" htmlFor={urlInputId}>Webpage link</label>
       <input id={urlInputId} type="url" value={url} onChange={(event) => setUrl(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); void library.uploadUrl(url).then(onAdded); } }} placeholder="Or paste a webpage link" required disabled={Boolean(library.uploading)} />
       <Button className="secondary-button" type="button" onClick={() => void library.uploadUrl(url).then(onAdded)} disabled={Boolean(library.uploading) || !url.trim()}>Add</Button>
-    </div>
-    <p className="upload-privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true"><path d="M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5z" /></svg><span>Private to this browser and deleted after 7 days. Stored and read by <a href="https://developers.cloudflare.com/workers-ai/platform/data-usage/">Cloudflare</a>.</span></p>
+    </div>}
+    <p className="upload-privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true"><path d="M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5z" /></svg><span>{import.meta.env.VITE_SOP_DEMO ? "Private to this browser and deleted after 7 days. This local demo reads PDF text on this machine; nothing is sent to a model or published to shared knowledge." : <>Private to this browser and deleted after 7 days. Stored and read by <a href="https://developers.cloudflare.com/workers-ai/platform/data-usage/">Cloudflare</a>.</>}</span></p>
     {library.uploading && <p role="status">{library.uploading}</p>}
     {library.error && <p className="notice notice-error" role="alert">{library.error}</p>}
   </section>;

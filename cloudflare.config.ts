@@ -1,5 +1,6 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 
+const sopDemo = process.env.MEMORY_BANK_SOP_DEMO === "1";
 export default defineConfig(({ mode }) => ({
   accountId: "6d5eb3fa868f53e83e13401577cdfc01",
   worker: {
@@ -22,8 +23,8 @@ export default defineConfig(({ mode }) => ({
       }),
     ],
     env: {
-      APP_ENV: bindings.text(mode === "development" ? "development" : "production"),
-      ...(mode === "development" ? {
+      APP_ENV: bindings.text(mode === "development" ? (sopDemo ? "sop-demo" : "development") : "production"),
+      ...(mode === "development" && !sopDemo ? {
         LOCAL_DATABASE_URL: bindings.secret(),
         MODEL_PROVIDER: bindings.secret(),
         MODEL_API: bindings.secret(),

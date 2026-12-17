@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { Hono } from "hono";
 import type { Env } from "./env.ts";
 import type { SourceCatalogEntry } from "../shared/protocol.ts";
@@ -10,6 +11,7 @@ import { reviewDraftMarkdown, simpleMethodEnabled } from "./simple.ts";
 import { requestSchema, startBriefSchema, passageSearchSchema, uploadUrlSchema } from "./schemas.ts";
 import { exportStarterPack, starterPackMarkdown } from "./packs.ts";
 import { searchPassages } from "./search.ts";
+import { askUploadedSop } from "./sop-demo.ts";
 import { modelConfig } from "./model.ts";
 import { attachmentRequest, createUpload, createUrlUpload, deleteUpload, limitUploads, listUploads, searchUploads, updateUpload, uploadDetail, uploadOriginal, uploadOwner } from "./uploads.ts";
 import type { SourceIndexStatus } from "../shared/uploads.ts";
@@ -86,8 +88,11 @@ function checkedRouteId(value: string, code: string): string {
 }
 
 export const app = new Hono<{ Bindings: Env }>();
+const sopDemoRoute = /^\/api\/(?:health|sources|evidence\/(?:passages|originals)\/[^/]+|uploads(?:\/[0-9a-f-]{36}(?:\/(?:original|process))?)?|sop-demo\/ask)$/u;
 
 app.use("*", async (c, next) => {
+  // The local SOP demo exposes only the library, private uploads, and SOP Q&A: no jobs, models, URL fetches, or semantic search.
+  if (c.env.APP_ENV === "sop-demo" && c.req.path.startsWith("/api/") && !sopDemoRoute.test(c.req.path)) return c.notFound();
   await next();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("X-Frame-Options", "DENY");
@@ -107,6 +112,19 @@ app.onError((error) => {
 });
 
 app.get("/api/health", (c) => c.json({ status: "ok" as const }));
+
+app.use("/api/sop-demo/*", async (c, next) => {
+  if (c.env.APP_ENV !== "sop-demo") return c.notFound();
+  await next();
+});
+
+app.post("/api/sop-demo/ask", async (c) => {
+  const owner = await uploadOwner(c.req.header("Authorization") ?? null);
+  const body = await readJsonBody(c.req.raw);
+  const parsed = z.object({ uploadId: z.string(), question: z.string().trim().min(1).max(500) }).strict().safeParse(body);
+  if (!parsed.success) throw new HttpFailure(400, "INVALID_REQUEST");
+  return c.json(await askUploadedSop(c.env, owner, parsed.data.uploadId, parsed.data.question));
+});
 
 app.get("/api/model-info", (c) => {
   const { provider, model, url } = modelConfig(c.env);

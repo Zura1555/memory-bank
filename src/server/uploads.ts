@@ -248,7 +248,8 @@ export async function uploadDetail(env: Env, owner: string, id: string): Promise
   return interrupted(source);
 }
 
-export async function uploadOriginal(env: Env, owner: string, id: string): Promise<Response> {
+// The retained original, checked against the SHA-256 recorded at upload.
+export async function uploadBytes(env: Env, owner: string, id: string): Promise<{ source: PrivateSourceDetail; bytes: ArrayBuffer }> {
   checkedId(id);
   const [{ source }, object] = await Promise.all([
     stored(env, owner, id),
@@ -257,6 +258,11 @@ export async function uploadOriginal(env: Env, owner: string, id: string): Promi
   if (!object) throw new HttpFailure(503, "UPLOAD_ORIGINAL_UNAVAILABLE");
   const bytes = await object.arrayBuffer();
   if (createHash("sha256").update(new Uint8Array(bytes)).digest("hex") !== source.sha256) throw new HttpFailure(503, "UPLOAD_ORIGINAL_UNAVAILABLE");
+  return { source, bytes };
+}
+
+export async function uploadOriginal(env: Env, owner: string, id: string): Promise<Response> {
+  const { source, bytes } = await uploadBytes(env, owner, id);
   return new Response(bytes, { headers: {
     "Content-Type": source.mimeType, "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(source.name)}`,
     "Content-Length": String(bytes.byteLength), "Cache-Control": "no-store",
@@ -324,8 +330,20 @@ function presentationText(bytes: Uint8Array): string {
   }).filter(Boolean).join("\n\n");
 }
 
+// Native PDF text per page, read inside the Worker without a model call.
+export async function pdfPages(bytes: Uint8Array): Promise<string[]> {
+  const { extractText, getDocumentProxy } = await import("unpdf");
+  const { text } = await extractText(await getDocumentProxy(new Uint8Array(bytes)), { mergePages: false });
+  return text;
+}
+
 async function extract(env: Env, source: PrivateSourceDetail, bytes: Uint8Array): Promise<string> {
   if (source.mimeType.startsWith("text/") && source.mimeType !== "text/html") return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  // The local SOP demo reads native PDF text on this machine and never calls Workers AI.
+  if (env.APP_ENV === "sop-demo") {
+    if (source.mimeType !== "application/pdf") throw new Error("Document conversion is off in this local demo, so only PDFs with selectable text can be read. The original is kept; delete it or upload a text PDF.");
+    return (await pdfPages(bytes)).join("\n\n");
+  }
   if (source.name.toLowerCase().endsWith(".pptx")) return presentationText(bytes);
   if (source.mimeType === "image/tiff") throw new Error("TIFF original retained. Automatic TIFF interpretation is unavailable; upload a reviewed UTF-8 transcription to use that content.");
   if (!env.AI) throw new Error("Cloudflare document conversion is unavailable. Original retained; choose Process again when the service is available.");
@@ -347,7 +365,7 @@ async function embeddings(env: Env, texts: string[]): Promise<number[][]> {
 export async function processUpload(env: Env, owner: string, id: string): Promise<void> {
   let { source, etag } = await stored(env, owner, id);
   if (["extracting", "indexing"].includes(source.state) && Date.now() - Date.parse(source.updatedAt) < PROCESS_TIMEOUT) throw new HttpFailure(409, "UPLOAD_PROCESSING");
-  if (source.state === "indexed") return;
+  if (source.state === "indexed" || source.state === "text_ready") return;
   source.error = null;
   activity(source, "extracting", source.hasText ? "Reusing retained extraction for an explicit indexing attempt." : "Extracting content; the original stays unchanged.");
   const save = async (): Promise<boolean> => {
@@ -373,6 +391,11 @@ export async function processUpload(env: Env, owner: string, id: string): Promis
       }
       source.text = text;
       source.hasText = true;
+    }
+    if (env.APP_ENV === "sop-demo") {
+      activity(source, "text_ready", "Read the PDF's native text on this machine. Semantic indexing is off in this local demo; no model was called.");
+      await save();
+      return;
     }
     const chunks = textChunks(source.text);
     source.chunkCount = chunks.length;

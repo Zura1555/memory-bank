@@ -6,6 +6,8 @@ import { expiryDate, uploadReadiness, uploadStateLabels, type PrivateSource, typ
 import { isPassage } from "../src/ui/passage";
 import { QuotedText, isStructuralPassage, loadPassage, passageLabel } from "./passage-text";
 import { UploadPicker, usePrivateUploads } from "./uploads";
+import { SopDemoGuide } from "./sop-demo";
+const demo = Boolean(import.meta.env.VITE_SOP_DEMO);
 import "./sources.css";
 
 type Resource = { key: string; title: string; caseId: string; group: string; type: string; date: string; status: string; privateSource?: PrivateSource; corpusSource?: SourceCatalogEntry };
@@ -123,6 +125,7 @@ export function SourceLibrary({ sources, indexStatus, loading, error, onSearchMe
     <div className="sources-collection">
       <header className="sources-heading"><h1 id="sources-title" ref={libraryHeading} tabIndex={-1}>Sources</h1>
         <Button className="secondary-button sources-add" onClick={() => setShowUpload(true)}><Icon name="add" />Add file</Button></header>
+      {demo && <SopDemoGuide onAdd={() => setShowUpload(true)} />}
       <div className="sources-toolbar" role="search" aria-label="Filter sources">
         <label className="sources-query"><Icon name="search" /><span className="visually-hidden">Search sources</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search titles, cases, and document text…" /></label>
         <label><span className="visually-hidden">Source collection</span><select aria-label="Source collection" value={space} onChange={(event) => setSpace(event.target.value)}><option value="">All sources</option><option value="public">Fictional case files</option><option value="private">Private uploads</option></select></label>
@@ -160,10 +163,28 @@ export function SourceLibrary({ sources, indexStatus, loading, error, onSearchMe
       <footer className="sources-library-footer"><Icon name="lock" /><p>Private files stay in this browser, out of the public corpus, and are deleted after 7 days.</p></footer>
     </div>
     {current && <aside className="source-detail-panel" ref={detailElement} tabIndex={-1} aria-label="Source details" onKeyDown={(event) => { if (event.key === "Escape" && !(event.target instanceof HTMLTextAreaElement)) { event.stopPropagation(); close(); } }}><SourceDetail key={current.key} resource={current} sources={sources} caseOptions={caseOptions} tab={tab} setTab={setTab} relatedView={relatedView} setRelatedView={setRelatedView} mapViewport={mapViewport} close={close} select={select} pointerMotion={pointerMotion} focusPassage={focusPassage} /></aside>}
-    <Dialog.Root open={showUpload} onOpenChange={setShowUpload}><Dialog.Portal className="source-dialog-portal" data-pointer-motion={pointerMotion || undefined}><Dialog.Backdrop className="evidence-backdrop" /><Dialog.Popup className="source-upload-dialog"><div className="source-modal-heading"><Dialog.Title>Add files</Dialog.Title><Dialog.Close className="icon-button" aria-label="Close upload"><Icon name="close" /></Dialog.Close></div><UploadPicker /><div className="source-upload-receipts">{library.sources.slice(0, 5).map((source) => <div key={source.id}><FileIcon type={source.mimeType} /><span>{source.name}<small>Private · until {expiryDate(source)}</small></span><Status value={uploadReadiness(source)} /></div>)}</div></Dialog.Popup></Dialog.Portal></Dialog.Root>
+    <Dialog.Root open={showUpload} onOpenChange={setShowUpload}><Dialog.Portal className="source-dialog-portal" data-pointer-motion={pointerMotion || undefined}><Dialog.Backdrop className="evidence-backdrop" /><Dialog.Popup className="source-upload-dialog"><div className="source-modal-heading"><Dialog.Title>Add files</Dialog.Title><Dialog.Close className="icon-button" aria-label="Close upload"><Icon name="close" /></Dialog.Close></div><UploadPicker /><div className="source-upload-receipts">{library.sources.slice(0, 5).map((source) => <UploadReceipt key={source.id} source={source} onOpen={() => { setShowUpload(false); select(`private:${source.id}`, "Content"); }} />)}</div></Dialog.Popup></Dialog.Portal></Dialog.Root>
     <Dialog.Root open={bulkAction.open} onOpenChange={(open) => { if (!open && !busy) setBulkAction((current) => ({ ...current, open: false })); }}><Dialog.Portal className="source-dialog-portal" data-pointer-motion={pointerMotion || undefined}><Dialog.Backdrop className="evidence-backdrop" /><Dialog.Popup className="source-upload-dialog"><Dialog.Title>{bulkAction.kind === "delete" ? "Delete selected sources?" : "Move selected sources to a case"}</Dialog.Title><Dialog.Description>{bulkAction.kind === "delete" ? "Originals, extracted text, and notes will be removed. Existing downloaded copies and submitted requests are not deleted." : "This organizes private uploads only. It does not publish them or turn them into checked historical evidence."}</Dialog.Description>{bulkAction.kind === "move" && <label className="source-form-field">Case<select value={targetCase} onChange={(event) => setTargetCase(event.target.value)}><option value="">Unassigned</option>{caseOptions.map(([id, title]) => <option key={id} value={id}>{title}</option>)}</select></label>}{actionError && <p className="notice notice-error" role="alert">{actionError}</p>}<div className="source-modal-actions"><button className="secondary-button" disabled={busy} onClick={() => setBulkAction((current) => ({ ...current, open: false }))}>Cancel</button><button className={bulkAction.kind === "delete" ? "secondary-button source-danger" : "primary-button"} disabled={busy || !allPrivate} onClick={() => void runBulk()}>{busy ? "Working…" : bulkAction.kind === "delete" ? "Delete sources" : "Move sources"}</button></div></Dialog.Popup></Dialog.Portal></Dialog.Root>
-    <details className="sources-search-disclosure"><summary>Search private source content by meaning</summary><PrivateSourceSearch onSelect={(id) => select(`private:${id}`, "Content")} /></details>
+    {!demo && <details className="sources-search-disclosure"><summary>Search private source content by meaning</summary><PrivateSourceSearch onSelect={(id) => select(`private:${id}`, "Content")} /></details>}
   </section>;
+}
+
+// Upload progress as three stages, so a viewer sees where the file is and what failed.
+function UploadReceipt({ source, onOpen }: { source: PrivateSource; onOpen: () => void }) {
+  const readiness = uploadReadiness(source);
+  const failed = readiness === "Couldn't read";
+  const stages = [
+    ["Saved privately", "done"],
+    [failed ? "Couldn't read the text" : readiness === "Ready to use" ? "Text read" : "Reading text…", failed ? "failed" : readiness === "Ready to use" ? "done" : "current"],
+    ...(failed ? [] : [["Ready in your library", readiness === "Ready to use" ? "done" : undefined] as const]),
+  ] as const;
+  return <div className="source-upload-receipt" data-state={failed ? "failed" : readiness === "Ready to use" ? "ready" : "working"}>
+    <div className="source-upload-receipt-head"><FileIcon type={source.mimeType} /><span>{source.name}<small>{fileLabel(source.mimeType)} · {(source.size / 1024).toFixed(1)} KiB · private until {expiryDate(source)}</small></span><Status value={readiness} /></div>
+    <div className="source-upload-progress" aria-hidden="true" />
+    <ol className="source-upload-stages">{stages.map(([label, state]) => <li key={label} data-state={state}>{label}</li>)}</ol>
+    {failed && source.error && <p className="notice notice-error">{source.error}</p>}
+    {readiness === "Ready to use" && <div className="source-upload-receipt-actions"><button className="secondary-button" type="button" onClick={onOpen}>Open in library</button>{demo && source.mimeType === "application/pdf" && <a className="primary-button" href={`/?sop&source=${source.id}`}>Ask this SOP</a>}</div>}
+  </div>;
 }
 
 function SourceDetail({ resource, sources, caseOptions, tab, setTab, relatedView, setRelatedView, mapViewport, close, select, pointerMotion, focusPassage }: { focusPassage: string | null; resource: Resource; sources: SourceCatalogEntry[]; caseOptions: [string, string][]; tab: Tab; setTab: (tab: Tab) => void; relatedView: "list" | "map"; setRelatedView: (view: "list" | "map") => void; mapViewport: RefObject<MapViewport | null>; close: () => void; select: (key: string, tab?: Tab) => void; pointerMotion: boolean }) {
@@ -221,7 +242,8 @@ function SourceDetail({ resource, sources, caseOptions, tab, setTab, relatedView
   return <>
     <header className="source-detail-heading"><FileIcon type={resource.type} /><div><h2>{resource.title}</h2><p>{privateSource ? `Private to this browser · until ${expiryDate(privateSource)}` : `${resource.group} · Fictional case file`}</p></div><button className="icon-button" aria-label="Close source details" onClick={close}><Icon name="close" /></button></header>
     <div className="source-detail-actions">{privateSource ? <>
-        {privateSource.hasText && <a className="primary-button" href="/" onClick={() => window.dispatchEvent(new CustomEvent("memory-bank:attach-source", { detail: privateSource.id }))}>Use in Ask</a>}
+        {privateSource.hasText && (demo ? privateSource.mimeType === "application/pdf" && <a className="primary-button" href={`/?sop&source=${privateSource.id}`}>Ask this SOP</a>
+          : <a className="primary-button" href="/" onClick={() => window.dispatchEvent(new CustomEvent("memory-bank:attach-source", { detail: privateSource.id }))}>Use in Ask</a>)}
         {privateSource.mimeType === "text/html"
           ? <button className="secondary-button" onClick={() => void library.download(privateSource)}><Icon name="download" />Download original</button>
           : <button className="secondary-button" onClick={() => void library.download(privateSource, true)}><Icon name="open" />Open original</button>}

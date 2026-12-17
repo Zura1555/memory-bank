@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUCKET = "memory-bank-originals"
 
 
-def publish(*, production: bool = False) -> None:
+def publish(*, production: bool = False, state_dir: str = ".cloudflare/state") -> None:
     manifest_path = ROOT / "corpus/manifest.json"
     catalog_path = ROOT / "corpus/catalog.json"
     cf = ROOT / "node_modules/.bin/cf"
@@ -48,13 +48,13 @@ def publish(*, production: bool = False) -> None:
                 if not local_path.is_relative_to(originals_root) or not local_path.is_file() or version["sourcePath"] != r2_key:
                     raise ValueError(f"source-to-versioned-R2 mapping is unsafe or inconsistent: {local_version['versionId']}")
                 subprocess.run(
-                    [str(cf), "r2", "objects", "put", r2_key, "--bucket-name", BUCKET, "--file", str(local_path), "--content-type", local_version["mimeType"], *([] if production else ["--local", "--persist-to", str(ROOT / ".cloudflare/state")])],
+                    [str(cf), "r2", "objects", "put", r2_key, "--bucket-name", BUCKET, "--file", str(local_path), "--content-type", local_version["mimeType"], *([] if production else ["--local", "--persist-to", str(ROOT / state_dir)])],
                     cwd=ROOT,
                     check=True,
                 )
                 uploaded += 1
     subprocess.run(
-        [str(cf), "r2", "objects", "put", "corpus/manifest.json", "--bucket-name", BUCKET, "--file", str(manifest_path), "--content-type", "application/json", *([] if production else ["--local", "--persist-to", str(ROOT / ".cloudflare/state")])],
+        [str(cf), "r2", "objects", "put", "corpus/manifest.json", "--bucket-name", BUCKET, "--file", str(manifest_path), "--content-type", "application/json", *([] if production else ["--local", "--persist-to", str(ROOT / state_dir)])],
         cwd=ROOT,
         check=True,
     )
@@ -64,9 +64,10 @@ def publish(*, production: bool = False) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--production", action="store_true", help="Upload to remote production R2 instead of the local simulation.")
+    parser.add_argument("--state-dir", default=".cloudflare/state", help="Local state directory, e.g. .cloudflare/anduin-sop for the SOP demo.")
     args = parser.parse_args()
     try:
-        publish(production=args.production)
+        publish(production=args.production, state_dir=args.state_dir)
     except Exception as error:
         print(f"corpus publication failed: {error}", file=sys.stderr)
         raise SystemExit(1)

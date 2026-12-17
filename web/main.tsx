@@ -9,6 +9,7 @@ import { Popover } from "@base-ui/react/popover";
 import { Tabs } from "@base-ui/react/tabs";
 import { WorkflowDrawer } from "./workflow-drawer";
 import { AppShell } from "./shell";
+import { SopDemo } from "./sop-demo";
 import { requestSpans } from "../src/server/request-constraints";
 import type {
   ArtifactAssessment,
@@ -1167,7 +1168,7 @@ function SourcesPage() {
   };
   return <EvidenceWorkspace sourceRef={passageRef} onInspect={setPassageRef}><section className="workflow sources-page" aria-labelledby="sources-title">
     <SourceLibrary sources={sources ?? []} indexStatus={indexStatus} loading={sources === null && !error} error={error} onSearchMeaning={searchByMeaning} />
-    {sources !== null && !error && <details className="sources-search-disclosure" open={semanticOpen} onToggle={(event) => setSemanticOpen(event.currentTarget.open)}>
+    {sources !== null && !error && !import.meta.env.VITE_SOP_DEMO && <details className="sources-search-disclosure" open={semanticOpen} onToggle={(event) => setSemanticOpen(event.currentTarget.open)}>
       <summary>Search public corpus passages by meaning</summary>
         <form className="screen source-semantic-search" role="search" aria-labelledby="semantic-search-title" aria-busy={semanticLoading} onSubmit={submitSemanticSearch}>
           <div>
@@ -2566,8 +2567,10 @@ function App({ active }: { active: boolean }) {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<PrivateUploadsProvider><AppShell
+const shell = <AppShell
   ask={(active) => <App active={active} />}
   sources={<SourcesPage />}
   knowledge={(recordId) => <KnowledgePage key={recordId ?? "all"} recordId={recordId} />}
- /></PrivateUploadsProvider>);
+  sop={<SopDemo />}
+/>;
+createRoot(document.getElementById("root")!).render(<PrivateUploadsProvider>{shell}</PrivateUploadsProvider>);

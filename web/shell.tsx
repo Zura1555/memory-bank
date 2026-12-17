@@ -8,9 +8,14 @@ import FolderLibraryIcon from "@hugeicons/core-free-icons/FolderLibraryIcon";
 import Menu01Icon from "@hugeicons/core-free-icons/Menu01Icon";
 import Message01Icon from "@hugeicons/core-free-icons/Message01Icon";
 
-type Page = "ask" | "sources" | "knowledge";
-const pageLabels: Record<Page, string> = { ask: "Ask", sources: "Sources", knowledge: "Knowledge" };
-const destinations: { page: Page; href: string; label: string; detail: string; icon: IconSvgElement }[] = [
+type Page = "ask" | "sources" | "knowledge" | "sop";
+const pageLabels: Record<Page, string> = { ask: "Ask", sources: "Sources", knowledge: "Knowledge", sop: "Ask the SOP" };
+const demo = Boolean(import.meta.env.VITE_SOP_DEMO);
+// The local SOP demo has two destinations: the library where the PDF is uploaded, and Q&A over it.
+const destinations: { page: Page; href: string; label: string; detail: string; icon: IconSvgElement }[] = demo ? [
+  { page: "sources", href: "/?sources", label: pageLabels.sources, detail: "Case files & your uploads", icon: FolderLibraryIcon },
+  { page: "sop", href: "/?sop", label: pageLabels.sop, detail: "Steps from your uploaded SOP", icon: Message01Icon },
+] : [
   { page: "ask", href: "/", label: pageLabels.ask, detail: "Find examples for a request", icon: Message01Icon },
   { page: "sources", href: "/?sources", label: pageLabels.sources, detail: "Case files & private uploads", icon: FolderLibraryIcon },
   { page: "knowledge", href: "/?knowledge", label: pageLabels.knowledge, detail: "Decisions & lessons", icon: BookOpen01Icon },
@@ -18,6 +23,7 @@ const destinations: { page: Page; href: string; label: string; detail: string; i
 
 function locationView() {
   const query = new URLSearchParams(window.location.search);
+  if (demo) return { page: query.has("sop") ? "sop" as Page : "sources" as Page, recordId: undefined };
   return query.has("knowledge")
     ? { page: "knowledge" as Page, recordId: query.get("knowledge") || undefined }
     : { page: query.has("sources") ? "sources" as Page : "ask" as Page, recordId: undefined };
@@ -36,10 +42,11 @@ function Navigation({ page }: { page: Page }) {
   </NavigationMenu.Root>;
 }
 
-export function AppShell({ ask, sources, knowledge }: {
+export function AppShell({ ask, sources, knowledge, sop }: {
   ask: (active: boolean) => ReactNode;
   sources: ReactNode;
   knowledge: (recordId?: string) => ReactNode;
+  sop: ReactNode;
 }) {
   const [view, setView] = useState(locationView);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -79,7 +86,7 @@ export function AppShell({ ask, sources, knowledge }: {
     if (!anchor || anchor.hasAttribute("download") || (anchor.target && anchor.target !== "_self")) return;
     const url = new URL(anchor.href);
     if (url.origin !== window.location.origin || url.pathname !== "/" || url.hash
-      || [...url.searchParams.keys()].some((key) => key !== "knowledge" && key !== "sources")) return;
+      || [...url.searchParams.keys()].some((key) => !["knowledge", "sources", "sop", "source"].includes(key))) return;
     event.preventDefault();
     navigating.current = true;
     if (url.href !== window.location.href) window.history.pushState(null, "", url);
@@ -119,14 +126,15 @@ export function AppShell({ ask, sources, knowledge }: {
           <span className="header-workspace">Memory Bank <span aria-hidden="true">/</span></span>
           <span className="header-page">{pageLabels[view.page]}</span>
         </div>
-        <span className="fictional-banner">Fictional examples</span>
+        <span className="fictional-banner">{demo ? "Local demo · sample SOP, not approved" : "Fictional examples"}</span>
       </header>
       <main id="main-content" ref={main} tabIndex={-1}>
-        <div hidden={view.page !== "ask"}>{ask(view.page === "ask")}</div>
+        {!demo && <div hidden={view.page !== "ask"}>{ask(view.page === "ask")}</div>}
         {view.page === "sources" && sources}
         {view.page === "knowledge" && knowledge(view.recordId)}
+        {view.page === "sop" && sop}
       </main>
-      <footer className="app-footer"><span>Memory Bank</span><span>Fictional evidence · checked before use</span></footer>
+      <footer className="app-footer"><span>Memory Bank</span><span>{demo ? "Runs locally · no model calls · uploads stay private" : "Fictional evidence · checked before use"}</span></footer>
     </div>
   </div>;
 }
